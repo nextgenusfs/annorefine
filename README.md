@@ -1,6 +1,6 @@
 # AnnoRefine
 
-[![CI](https://github.com/nextgenusfs/annorefine/workflows/CI/badge.svg)](https://github.com/nextgenusfs/annorefine/actions)
+[![Tests](https://github.com/nextgenusfs/annorefine/actions/workflows/tests.yml/badge.svg)](https://github.com/nextgenusfs/annorefine/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![PyPI](https://img.shields.io/pypi/v/annorefine.svg)](https://pypi.org/project/annorefine/)
 [![Documentation](https://img.shields.io/badge/docs-mkdocs-blue.svg)](https://nextgenusfs.github.io/annorefine/)

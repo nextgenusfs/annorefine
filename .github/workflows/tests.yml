@@ -1,0 +1,207 @@
+name: Tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version-consistency:
+    name: Version consistency check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check version metadata consistency
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          pkg_name = pyproject["project"]["name"]
+          pkg_norm = re.sub(r"[-_.]+", "-", pkg_name).lower()
+          version = pyproject["project"]["version"]
+          print(f"pyproject.toml: {version}")
+
+          failed = False
+
+          cff_path = pathlib.Path("CITATION.cff")
+          if cff_path.exists():
+              match = re.search(
+                  r"^version:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
+                  cff_path.read_text(),
+                  re.MULTILINE,
+              )
+              cff_ver = match.group(1) if match else ""
+              print(f"CITATION.cff:   {cff_ver or '<missing>'}")
+              if cff_ver != version:
+                  print(
+                      f"::error file=CITATION.cff::CITATION.cff version ({cff_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
+
+          cargo_path = pathlib.Path("Cargo.toml")
+          if cargo_path.exists():
+              cargo_ver = tomllib.loads(cargo_path.read_text())["package"]["version"]
+              print(f"Cargo.toml:     {cargo_ver}")
+              if cargo_ver != version:
+                  print(
+                      f"::error file=Cargo.toml::Cargo.toml version ({cargo_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
+
+          lock_path = pathlib.Path("pixi.lock")
+          if lock_path.exists():
+              lock_ver = ""
+              found = False
+              for line in lock_path.read_text().splitlines():
+                  name_match = re.match(r"^  name:\s*(\S+)\s*$", line)
+                  if name_match:
+                      candidate = re.sub(r"[-_.]+", "-", name_match.group(1)).lower()
+                      found = candidate == pkg_norm
+                      continue
+                  if found:
+                      ver_match = re.match(r"^  version:\s*(\S+)\s*$", line)
+                      if ver_match:
+                          lock_ver = ver_match.group(1)
+                          break
+              print(f"pixi.lock:      {lock_ver or '<missing>'}")
+              if lock_ver != version:
+                  print(
+                      f"::error file=pixi.lock::pixi.lock pins {pkg_name} ({lock_ver}) "
+                      f"but pyproject.toml is {version}. Run 'pixi install' locally and "
+                      "commit the refreshed pixi.lock."
+                  )
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+          PY
+
+  test-rust:
+    name: Test Rust
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install system dependencies (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Install system dependencies (macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          brew install openssl pkg-config
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+        continue-on-error: true
+
+      - name: Run clippy
+        run: cargo clippy -- -W clippy::all
+        continue-on-error: true
+
+      - name: Run tests
+        run: cargo test --verbose
+
+      - name: Build release
+        run: cargo build --release --verbose
+
+  test-python:
+    name: Test Python
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+        include:
+          - os: macos-latest
+            python-version: '3.11'
+          - os: macos-latest
+            python-version: '3.13'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install system dependencies (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Install system dependencies (macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          brew install openssl pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl)/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+
+      - name: Create virtual environment
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip
+          pip install maturin[patchelf] pytest pytest-cov
+
+      - name: Build Python package
+        run: |
+          source .venv/bin/activate
+          maturin develop --features python
+
+      - name: Run Python tests
+        run: |
+          source .venv/bin/activate
+          pytest tests/ -v

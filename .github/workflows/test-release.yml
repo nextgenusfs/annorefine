@@ -1,0 +1,315 @@
+name: Test Release to TestPyPI
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE_NAME: annorefine
+
+jobs:
+  validate-tag:
+    name: Validate version and tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      release_version: ${{ steps.validate.outputs.release_version }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate tag and version consistency
+        id: validate
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          pkg_name = pyproject["project"]["name"]
+          pkg_norm = re.sub(r"[-_.]+", "-", pkg_name).lower()
+          version = pyproject["project"]["version"]
+          print(f"pyproject.toml: {version}")
+
+          failed = False
+
+          cff_path = pathlib.Path("CITATION.cff")
+          if cff_path.exists():
+              match = re.search(
+                  r"^version:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
+                  cff_path.read_text(),
+                  re.MULTILINE,
+              )
+              cff_ver = match.group(1) if match else ""
+              print(f"CITATION.cff:   {cff_ver or '<missing>'}")
+              if cff_ver != version:
+                  print(
+                      f"::error file=CITATION.cff::CITATION.cff version ({cff_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
+
+          cargo_path = pathlib.Path("Cargo.toml")
+          if cargo_path.exists():
+              cargo_ver = tomllib.loads(cargo_path.read_text())["package"]["version"]
+              print(f"Cargo.toml:     {cargo_ver}")
+              if cargo_ver != version:
+                  print(
+                      f"::error file=Cargo.toml::Cargo.toml version ({cargo_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
+
+          lock_path = pathlib.Path("pixi.lock")
+          if lock_path.exists():
+              lock_ver = ""
+              found = False
+              for line in lock_path.read_text().splitlines():
+                  name_match = re.match(r"^  name:\s*(\S+)\s*$", line)
+                  if name_match:
+                      candidate = re.sub(r"[-_.]+", "-", name_match.group(1)).lower()
+                      found = candidate == pkg_norm
+                      continue
+                  if found:
+                      ver_match = re.match(r"^  version:\s*(\S+)\s*$", line)
+                      if ver_match:
+                          lock_ver = ver_match.group(1)
+                          break
+              print(f"pixi.lock:      {lock_ver or '<missing>'}")
+              if lock_ver != version:
+                  print(
+                      f"::error file=pixi.lock::pixi.lock pins {pkg_name} ({lock_ver}) "
+                      f"but pyproject.toml is {version}."
+                  )
+                  failed = True
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          tag_pattern = re.compile(
+              r"^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?"
+              r"((a|b|rc)[0-9]+|\.post[0-9]+|\.dev[0-9]+)?$"
+          )
+
+          if ref_type == "tag":
+              if not tag_pattern.match(ref_name):
+                  print(
+                      f"::error::Invalid tag format '{ref_name}'. "
+                      "Expected SemVer/CalVer (e.g., v2026.2.22 or 2026.2.22)."
+                  )
+                  failed = True
+              tag_version = ref_name.removeprefix("v")
+              if tag_version != version:
+                  print(
+                      f"::error::Tag version ({tag_version}) does not match "
+                      f"pyproject.toml version ({version})."
+                  )
+                  failed = True
+              tag = ref_name
+          else:
+              tag = f"v{version}"
+
+          if failed:
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"release_version={version}\n")
+          PY
+
+  build-wheels-linux:
+    name: Build Linux wheels
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build wheels in manylinux container
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64
+          manylinux: 2_28
+          args: --release --out dist --features python -i python${{ matrix.python-version }}
+          before-script-linux: |
+            # Install dependencies needed for building in the manylinux container
+            # - openssl-devel: for OpenSSL support
+            # - perl-IPC-Cmd: for OpenSSL build scripts
+            # - clang-devel: provides libclang for bindgen (needed by hts-sys/rust-htslib)
+            yum install -y openssl-devel perl-IPC-Cmd clang-devel
+            # Find and set LIBCLANG_PATH for bindgen
+            export LIBCLANG_PATH=$(find /usr/lib* -name "libclang.so*" 2>/dev/null | head -1 | xargs dirname)
+            echo "LIBCLANG_PATH set to: $LIBCLANG_PATH"
+            # Build the Rust binary inside the container
+            python build.py || true
+          rust-toolchain: stable
+        env:
+          # Tell openssl-sys to use the system OpenSSL instead of building from source
+          OPENSSL_NO_VENDOR: "1"
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-linux-py${{ matrix.python-version }}
+          path: dist/*.whl
+
+  build-wheels-macos:
+    name: Build macOS wheels on ${{ matrix.os }}
+    needs: validate-tag
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install system dependencies (macOS)
+        run: |
+          brew install openssl pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl)/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+
+      - name: Install maturin
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install maturin
+
+      - name: Build Rust binary for wheel
+        run: python build.py
+
+      - name: Build wheel
+        run: maturin build --release --out dist --features python
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: dist/*.whl
+
+  test-install:
+    name: Test installation
+    needs: [build-wheels-linux, build-wheels-macos]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact-os: linux
+            python-version: '3.10'
+          - os: ubuntu-latest
+            artifact-os: linux
+            python-version: '3.13'
+          - os: macos-latest
+            artifact-os: macos-latest
+            python-version: '3.10'
+          - os: macos-latest
+            artifact-os: macos-latest
+            python-version: '3.13'
+
+    steps:
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download wheel artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: wheels-${{ matrix.artifact-os }}-py${{ matrix.python-version }}
+          path: dist/
+
+      - name: Test wheel installation
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl
+          python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+
+  publish-to-testpypi:
+    name: Publish to TestPyPI
+    needs: [validate-tag, build-wheels-linux, build-wheels-macos, test-install]
+    runs-on: ubuntu-latest
+
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/annorefine
+
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download all wheel artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist/
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+          verbose: true
+          print-hash: true
+
+  verify-testpypi:
+    name: Verify TestPyPI installation
+    needs: [validate-tag, publish-to-testpypi]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-15-intel]
+        python-version: ['3.10', '3.13']
+    env:
+      RELEASE_VERSION: ${{ needs.validate-tag.outputs.release_version }}
+
+    steps:
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install and verify from TestPyPI
+        run: |
+          python -m pip install --upgrade pip
+          for attempt in $(seq 1 18); do
+            echo "Attempt ${attempt}/18: installing ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI..."
+            if python -m pip install --no-cache-dir \
+              --index-url https://test.pypi.org/simple/ \
+              --extra-index-url https://pypi.org/simple/ \
+              "${PACKAGE_NAME}==${RELEASE_VERSION}"; then
+              python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Failed to install ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI after 180 seconds."
+          exit 1
