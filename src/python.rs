@@ -12,10 +12,14 @@ use rust_htslib::bam::Read;
 
 #[cfg(feature = "python")]
 use crate::{
-    bam::{get_alignment_stats_with_gene_models_mapped, strand_bias_from_library_type},
+    bam::{
+        get_alignment_stats_with_gene_models_mapped, library_type_from_strand_bias,
+        strand_bias_from_library_type,
+    },
     bam2hints::Bam2HintsConverter,
     gff3::parse_gff3_file,
     hints_output::{utils::remove_redundant_hints, HintsWriter},
+    novel_genes::detect_novel_genes,
     output::{validate_gene_models, Gff3Writer},
     refinement::RefinementEngine,
     types::{AugustusHint, Bam2HintsConfig, LibraryType, RefinementConfig, StrandBias},
@@ -534,6 +538,195 @@ pub fn refine_annotations<'py>(
     Ok(result)
 }
 
+/// Python interface for standalone de novo gene model prediction
+#[cfg(feature = "python")]
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (fasta_file, bam_file, output_file, gff3_file = None, config = None, threads = None, contig_map = None))]
+pub fn denovo_predict<'py>(
+    py: Python<'py>,
+    fasta_file: &str,
+    bam_file: &str,
+    output_file: &str,
+    gff3_file: Option<&str>,
+    config: Option<PyRefinementConfig>,
+    threads: Option<usize>,
+    contig_map: Option<std::collections::HashMap<String, String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut rust_config = try_build_refinement_config(config.unwrap_or_else(|| {
+        PyRefinementConfig::new(
+            5,
+            3,
+            0,
+            true,
+            10,
+            300,
+            50,
+            true,
+            0.65,
+            10000,
+            "auto".to_string(),
+        )
+    }))?;
+    rust_config.enable_novel_gene_detection = true;
+
+    let contig_mapping = contig_map.unwrap_or_default();
+    let fasta_path = fasta_file.to_string();
+    let bam_path = bam_file.to_string();
+    let out_path = output_file.to_string();
+    let gff3_path = gff3_file.map(str::to_string);
+
+    let (novel_genes, final_lib) = py.allow_threads(
+        || -> PyResult<(Vec<crate::types::GeneModel>, LibraryType)> {
+            let genome = crate::fasta::parse_fasta_file(&fasta_path).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                    "Failed to load genome: {:?}",
+                    e
+                ))
+            })?;
+
+            let existing_genes = if let Some(ref gff_p) = gff3_path {
+                parse_gff3_file(gff_p).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                        "Failed to parse GFF3: {:?}",
+                        e
+                    ))
+                })?
+            } else {
+                Vec::new()
+            };
+
+            let effective_lib = if rust_config.library_type == LibraryType::Auto {
+                if !existing_genes.is_empty() {
+                    let stats = get_alignment_stats_with_gene_models_mapped(
+                        &bam_path,
+                        &existing_genes,
+                        rust_config.strand_bias_threshold,
+                        rust_config.max_reads_for_strand_detection,
+                        if contig_mapping.is_empty() {
+                            None
+                        } else {
+                            Some(&contig_mapping)
+                        },
+                    )
+                    .map_err(|e| {
+                        PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                            "Failed to analyze BAM file: {:?}",
+                            e
+                        ))
+                    })?;
+                    library_type_from_strand_bias(stats.strand_bias)
+                } else {
+                    log::warn!(
+                        "No gff3_file provided for library_type='auto'; defaulting to unstranded (UU)"
+                    );
+                    LibraryType::PairedUnstranded
+                }
+            } else {
+                rust_config.library_type
+            };
+
+            let novel_genes = if let Some(num_threads) = threads.filter(|&t| t > 1) {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(num_threads)
+                    .build()
+                    .map_err(|e| {
+                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                            "Failed to create thread pool: {}",
+                            e
+                        ))
+                    })?;
+                pool.install(|| {
+                    detect_novel_genes(
+                        &rust_config,
+                        &contig_mapping,
+                        &existing_genes,
+                        std::path::Path::new(&bam_path),
+                        &genome,
+                        effective_lib,
+                    )
+                })
+            } else {
+                detect_novel_genes(
+                    &rust_config,
+                    &contig_mapping,
+                    &existing_genes,
+                    std::path::Path::new(&bam_path),
+                    &genome,
+                    effective_lib,
+                )
+            }
+            .map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "De novo prediction failed: {:?}",
+                    e
+                ))
+            })?;
+
+            validate_gene_models(&novel_genes).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "Gene model validation failed: {:?}",
+                    e
+                ))
+            })?;
+
+            let mut writer = Gff3Writer::new(&out_path).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                    "Failed to create output file: {:?}",
+                    e
+                ))
+            })?;
+            writer.write_gene_models(&novel_genes).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                    "Failed to write output: {:?}",
+                    e
+                ))
+            })?;
+
+            Ok((novel_genes, effective_lib))
+        },
+    )?;
+
+    let multi_exon = novel_genes
+        .iter()
+        .filter(|g| g.transcripts.first().is_some_and(|t| t.exons.len() > 1))
+        .count();
+    let single_exon = novel_genes.len().saturating_sub(multi_exon);
+
+    let lib_code = match final_lib {
+        LibraryType::Auto => "auto",
+        LibraryType::SingleForward => "F",
+        LibraryType::SingleReverse => "R",
+        LibraryType::SingleUnstranded => "U",
+        LibraryType::PairedRF => "RF",
+        LibraryType::PairedFR => "FR",
+        LibraryType::PairedUnstranded => "UU",
+    };
+
+    let py_gene_models: Vec<PyGeneModel> = novel_genes
+        .iter()
+        .map(|gene| PyGeneModel {
+            id: gene.id.clone(),
+            chromosome: gene.chromosome.clone(),
+            start: gene.start,
+            end: gene.end,
+            strand: format!("{:?}", gene.strand),
+            has_structural_changes: gene.has_structural_changes,
+            transcript_count: gene.transcripts.len(),
+        })
+        .collect();
+
+    let result = PyDict::new_bound(py);
+    result.set_item("novel_genes_detected", novel_genes.len())?;
+    result.set_item("multi_exon_genes", multi_exon)?;
+    result.set_item("single_exon_genes", single_exon)?;
+    result.set_item("library_type", lib_code)?;
+    result.set_item("output_file", output_file)?;
+    result.set_item("gene_models", py_gene_models.into_py(py))?;
+
+    Ok(result)
+}
+
 /// Python interface for bam2hints conversion
 #[cfg(feature = "python")]
 #[pyfunction]
@@ -1020,6 +1213,7 @@ pub fn detect_library_type<'py>(
 #[pymodule]
 fn _annorefine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(refine_annotations, m)?)?;
+    m.add_function(wrap_pyfunction!(denovo_predict, m)?)?;
     m.add_function(wrap_pyfunction!(bam2hints_convert, m)?)?;
     m.add_function(wrap_pyfunction!(join_hints, m)?)?;
     m.add_function(wrap_pyfunction!(filter_hints, m)?)?;

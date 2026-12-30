@@ -1561,3 +1561,189 @@ fn test_novel_genes_contig_map_and_min_exon_length() {
     );
     validate_gene_models(&genes).unwrap();
 }
+
+#[test]
+fn test_novel_genes_filters_rf_strand_leakage_and_recovers_micro_exon_and_3prime_stop() {
+    let dir = tempdir().unwrap();
+    let bam_path = dir.path().join("novel_v2.bam");
+
+    let mut seq = vec![b'C'; 2200];
+
+    // 1. High-depth '+' locus (100x) with 10x '-' strand leakage (10/110 = 0.091 < 0.30).
+    //    Place a valid ORF only on '-' to verify leakage filtering rejects the '-' call.
+    write_slice_1based(&mut seq, 131, &reverse_complement_bytes(&build_orf(240)));
+
+    // 2. 3-exon '+' gene with a 12 bp internal micro-exon under default min_exon_length = 50:
+    //    Exon 1: 601..=740 (5' UTR 601..=630, CDS 631..=740 = 110 bp, phase 0)
+    //    Intron 1: 741..=800 (60 bp, GT-AG)
+    //    Exon 2: 801..=812 (12 bp micro-exon, CDS 801..=812 = 12 bp, phase 1)
+    //    Intron 2: 813..=872 (60 bp, GT-AG)
+    //    Exon 3: 873..=1030 (CDS 873..=990 = 118 bp, phase 1; 3' UTR 991..=1030)
+    let micro_orf = build_orf(240);
+    write_slice_1based(&mut seq, 631, &micro_orf[..110]);
+    write_slice_1based(&mut seq, 741, b"GT");
+    write_slice_1based(&mut seq, 799, b"AG");
+    write_slice_1based(&mut seq, 801, &micro_orf[110..122]);
+    write_slice_1based(&mut seq, 813, b"GT");
+    write_slice_1based(&mut seq, 871, b"AG");
+    write_slice_1based(&mut seq, 873, &micro_orf[122..240]);
+
+    // 3. 2-exon '+' gene whose read coverage terminates 45 bp before its true stop codon:
+    //    Exon 1: 1301..=1450 (5' UTR 1301..=1330, CDS 1331..=1450 = 120 bp, phase 0)
+    //    Intron: 1451..=1510 (60 bp, GT-AG)
+    //    Covered Exon 2: 1511..=1660 (150 bp; CDS 1511..=1660, no stop yet)
+    //    True downstream stop codon ends at 1705 (+45 bp)
+    let open_orf = build_orf(315); // 120 + 150 + 45 = 315 bp
+    write_slice_1based(&mut seq, 1331, &open_orf[..120]);
+    write_slice_1based(&mut seq, 1451, b"GT");
+    write_slice_1based(&mut seq, 1509, b"AG");
+    write_slice_1based(&mut seq, 1511, &open_orf[120..315]);
+
+    let mut genome = Genome::new();
+    genome.add_sequence(GenomeSequence {
+        id: "chr1".to_string(),
+        description: None,
+        sequence: seq,
+    });
+
+    let mut records = Vec::new();
+    // 100x '+' reads vs 10x '-' leakage reads on locus 1
+    for i in 0..100 {
+        records.push(make_record(
+            format!("sense_{i}").as_bytes(),
+            0,
+            100,
+            CigarString(vec![Cigar::Match(350)]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+    }
+    for i in 0..10 {
+        records.push(make_record(
+            format!("leak_{i}").as_bytes(),
+            0,
+            100,
+            CigarString(vec![Cigar::Match(350)]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+    }
+    // 12x reads for micro-exon gene and 3'-truncated gene
+    for i in 0..12 {
+        records.push(make_record(
+            format!("micro_{i}").as_bytes(),
+            0,
+            600,
+            CigarString(vec![
+                Cigar::Match(140),
+                Cigar::RefSkip(60),
+                Cigar::Match(12),
+                Cigar::RefSkip(60),
+                Cigar::Match(158),
+            ]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+        records.push(make_record(
+            format!("trunc3_{i}").as_bytes(),
+            0,
+            1300,
+            CigarString(vec![
+                Cigar::Match(150),
+                Cigar::RefSkip(60),
+                Cigar::Match(150),
+            ]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+    }
+    write_indexed_bam(&bam_path, &[("chr1", 2200)], records);
+
+    let mut genes = Vec::new();
+    let config = RefinementConfig {
+        min_coverage: 5,
+        min_splice_support: 3,
+        enable_novel_gene_detection: true,
+        min_novel_gene_coverage: 10,
+        min_novel_gene_length: 300,
+        min_exon_length: 50,
+        validate_splice_sites: true,
+        library_type: LibraryType::PairedRF,
+        ..RefinementConfig::default()
+    };
+    let engine = RefinementEngine::new(config);
+    let summary = engine
+        .refine_gene_models_with_strand_bias(
+            &mut genes,
+            &bam_path,
+            &genome,
+            StrandBias::ReverseStranded,
+        )
+        .unwrap();
+
+    assert_eq!(summary.novel_genes_detected, 2);
+    assert!(genes.iter().all(|g| g.start > 450));
+
+    let code = GeneticCode::standard();
+    let micro = genes.iter().find(|g| g.start == 601).unwrap();
+    assert_eq!(
+        micro.transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(601, 740), (801, 812), (873, 1030)]
+    );
+    assert_eq!(
+        micro.transcripts[0]
+            .cds_regions
+            .iter()
+            .map(|c| (c.start, c.end, c.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (631, 740, Some(0)),
+            (801, 812, Some(1)),
+            (873, 990, Some(1))
+        ]
+    );
+    assert!(
+        validate_cds(
+            &micro.transcripts[0],
+            &genome,
+            "chr1",
+            Strand::Forward,
+            &code
+        )
+        .unwrap()
+        .is_valid
+    );
+
+    let ext = genes.iter().find(|g| g.start == 1301).unwrap();
+    assert_eq!(ext.end, 1705);
+    assert_eq!(
+        ext.transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(1301, 1450), (1511, 1705)]
+    );
+    assert_eq!(
+        ext.transcripts[0]
+            .cds_regions
+            .iter()
+            .map(|c| (c.start, c.end, c.phase))
+            .collect::<Vec<_>>(),
+        vec![(1331, 1450, Some(0)), (1511, 1705, Some(0))]
+    );
+    assert!(
+        validate_cds(&ext.transcripts[0], &genome, "chr1", Strand::Forward, &code)
+            .unwrap()
+            .is_valid
+    );
+    validate_gene_models(&genes).unwrap();
+}

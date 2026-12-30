@@ -19,13 +19,21 @@ const MIN_NOVEL_INTRON_LEN: u64 = 20;
 const MAX_NOVEL_INTRON_LEN: u64 = 50_000;
 /// Merge adjacent coverage islands separated by at most this many uncovered bases.
 /// Must remain strictly smaller than `MIN_NOVEL_INTRON_LEN`.
-const MAX_SMALL_EXON_GAP: u64 = 10;
+const MAX_SMALL_EXON_GAP: u64 = 18;
 /// Allow splice junction endpoints slightly outside a coverage island boundary to snap.
 const MAX_SPLICE_ANCHOR_GAP: u64 = 25;
 /// Require `support / (support + mean_intron_depth) >= MIN_SPLICE_FRACTION`.
 const MIN_SPLICE_FRACTION: f64 = 0.10;
 /// Minimum fraction of an internal exon's bases covered at `>= boundary_cov`.
 const MIN_INTERNAL_EXON_COV_FRACTION: f64 = 0.70;
+/// Minimum length for internal exons bounded by canonical validated splice junctions.
+const MIN_INTERNAL_MICRO_EXON_VALIDATED: u64 = 3;
+/// Minimum length for internal exons when splice site validation is disabled.
+const MIN_INTERNAL_MICRO_EXON_UNVALIDATED: u64 = 15;
+/// Minimum sense/(sense+antisense) coverage fraction for unspliced/unvalidated stranded calls.
+const MIN_STRAND_DOMINANCE: f64 = 0.30;
+/// Maximum downstream bases to scan when completing a 3'-open ORF to an in-frame stop codon.
+const MAX_3PRIME_STOP_EXTENSION: u64 = 300;
 /// Cap junctions per donor/acceptor site when a locus exceeds `MAX_LOCUS_JUNCTIONS_BEFORE_PRUNE`.
 const MAX_LOCUS_JUNCTIONS_BEFORE_PRUNE: usize = 500;
 const MAX_JUNCTIONS_PER_SITE: usize = 3;
@@ -562,7 +570,8 @@ fn prune_locus_junctions(junctions: Vec<AnchoredJunction>) -> Vec<AnchoredJuncti
 pub(crate) fn assemble_locus_exons(
     islands: &[CoverageIsland],
     raw_junctions: Vec<SpliceJunction>,
-    min_exon_length: u64,
+    min_terminal_exon_length: u64,
+    min_internal_exon_length: u64,
 ) -> Vec<(Vec<Exon>, Vec<SpliceJunction>)> {
     let mut dedup: BTreeMap<(u64, u64), SpliceJunction> = BTreeMap::new();
     for j in raw_junctions {
@@ -594,7 +603,7 @@ pub(crate) fn assemble_locus_exons(
     if anchored.is_empty() {
         return islands
             .iter()
-            .filter(|isl| isl.end.saturating_sub(isl.start) + 1 >= min_exon_length)
+            .filter(|isl| isl.end.saturating_sub(isl.start) + 1 >= min_terminal_exon_length)
             .map(|isl| {
                 (
                     vec![Exon {
@@ -618,7 +627,7 @@ pub(crate) fn assemble_locus_exons(
         let mut best_score: Option<(u64, usize)> = None;
         let mut best_prev: Option<usize> = None;
 
-        if di.start <= ji.donor_pos && ji.donor_pos - di.start + 1 >= min_exon_length {
+        if di.start <= ji.donor_pos && ji.donor_pos - di.start + 1 >= min_terminal_exon_length {
             best_score = Some((ji.support_count as u64, 1));
         }
 
@@ -631,7 +640,7 @@ pub(crate) fn assemble_locus_exons(
                 continue;
             }
             let exon_len = ji.donor_pos - jp.acceptor_pos + 1;
-            if exon_len < min_exon_length {
+            if exon_len < min_internal_exon_length {
                 continue;
             }
             let cov_frac = covered_fraction_in_interval(islands, jp.acceptor_pos, ji.donor_pos);
@@ -656,7 +665,7 @@ pub(crate) fn assemble_locus_exons(
         };
         let ji = &anchored[i].junction;
         let ai = &islands[anchored[i].acceptor_island];
-        if ji.acceptor_pos > ai.end || ai.end - ji.acceptor_pos + 1 < min_exon_length {
+        if ji.acceptor_pos > ai.end || ai.end - ji.acceptor_pos + 1 < min_terminal_exon_length {
             continue;
         }
         if best_end.is_none_or(|(_, b)| score > b) {
@@ -702,7 +711,7 @@ pub(crate) fn assemble_locus_exons(
         // Fallback: no junction chain satisfied exon-length and continuity constraints.
         islands
             .iter()
-            .filter(|isl| isl.end.saturating_sub(isl.start) + 1 >= min_exon_length)
+            .filter(|isl| isl.end.saturating_sub(isl.start) + 1 >= min_terminal_exon_length)
             .map(|isl| {
                 (
                     vec![Exon {
@@ -800,49 +809,269 @@ fn extract_spliced_sequence(exons: &[Exon], chromosome: &str, genome: &Genome) -
     (!seq.is_empty()).then_some(seq)
 }
 
+/// Find the longest 3'-open ORF (`ATG` with no in-frame stop codon to end of sequence).
+/// Stops tracking across codons containing non-`ACGT` bases so ambiguous gaps are not extended.
+fn find_longest_open_orf(sequence: &str) -> Option<usize> {
+    let bytes = sequence.as_bytes();
+    let mut best_start: Option<usize> = None;
+    let mut best_len = 0usize;
+
+    for frame in 0..3 {
+        let mut start_pos: Option<usize> = None;
+        let mut i = frame;
+        while i + 3 <= bytes.len() {
+            let codon = [
+                bytes[i].to_ascii_uppercase(),
+                bytes[i + 1].to_ascii_uppercase(),
+                bytes[i + 2].to_ascii_uppercase(),
+            ];
+            let valid_bases = codon
+                .iter()
+                .all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'));
+            if !valid_bases {
+                start_pos = None;
+                i += 3;
+                continue;
+            }
+            if start_pos.is_none() && &codon == b"ATG" {
+                start_pos = Some(i);
+            } else if start_pos.is_some() && matches!(&codon, b"TAA" | b"TAG" | b"TGA") {
+                start_pos = None;
+            }
+            i += 3;
+        }
+        if let Some(s) = start_pos {
+            let len = bytes.len() - s;
+            if len > best_len {
+                best_len = len;
+                best_start = Some(s);
+            }
+        }
+    }
+
+    best_start
+}
+
+#[inline]
+fn complement_acgt(b: u8) -> Option<u8> {
+    match b.to_ascii_uppercase() {
+        b'A' => Some(b'T'),
+        b'C' => Some(b'G'),
+        b'G' => Some(b'C'),
+        b'T' => Some(b'A'),
+        _ => None,
+    }
+}
+
+struct OrfExtensionCtx<'a> {
+    chromosome: &'a str,
+    genome: &'a Genome,
+    existing: &'a ExistingIntervals,
+    check_strand: Strand,
+}
+
+/// Attempt to extend the 3' terminal exon up to `MAX_3PRIME_STOP_EXTENSION` bp downstream
+/// in transcription order to close an open ORF at an in-frame stop codon without overlapping
+/// existing annotations.
+fn try_extend_3prime_to_stop(
+    exons: &[Exon],
+    strand: Strand,
+    tx_seq: &str,
+    open_start: usize,
+    ext_ctx: &OrfExtensionCtx<'_>,
+) -> Option<(Vec<Exon>, usize, usize)> {
+    let &OrfExtensionCtx {
+        chromosome,
+        genome,
+        existing,
+        check_strand,
+    } = ext_ctx;
+    if exons.is_empty() || open_start >= tx_seq.len() {
+        return None;
+    }
+    let genome_seq = &genome.sequences.get(chromosome)?.sequence;
+    let open_len = tx_seq.len() - open_start;
+    let rem = open_len % 3;
+
+    let mut sorted_exons = exons.to_vec();
+    sorted_exons.sort_by_key(|e| e.start);
+
+    let mut tail = Vec::with_capacity(rem + MAX_3PRIME_STOP_EXTENSION as usize);
+    for &b in &tx_seq.as_bytes()[tx_seq.len() - rem..] {
+        let up = b.to_ascii_uppercase();
+        if !matches!(up, b'A' | b'C' | b'G' | b'T') {
+            return None;
+        }
+        tail.push(up);
+    }
+
+    match strand {
+        Strand::Forward => {
+            let last_end = sorted_exons.last()?.end as usize;
+            let limit = (last_end + MAX_3PRIME_STOP_EXTENSION as usize).min(genome_seq.len());
+            for &b in &genome_seq[last_end..limit] {
+                let up = b.to_ascii_uppercase();
+                if !matches!(up, b'A' | b'C' | b'G' | b'T') {
+                    break;
+                }
+                tail.push(up);
+            }
+        }
+        Strand::Reverse => {
+            let first_start = sorted_exons.first()?.start;
+            if first_start <= 1 {
+                return None;
+            }
+            let ext_low = first_start.saturating_sub(MAX_3PRIME_STOP_EXTENSION).max(1);
+            for pos_1based in (ext_low..first_start).rev() {
+                let idx = (pos_1based - 1) as usize;
+                let Some(comp) = complement_acgt(genome_seq[idx]) else {
+                    break;
+                };
+                tail.push(comp);
+            }
+        }
+        Strand::Unknown => return None,
+    }
+
+    let mut k = 0usize;
+    while k + 3 <= tail.len() {
+        let codon = [tail[k], tail[k + 1], tail[k + 2]];
+        if matches!(&codon, b"TAA" | b"TAG" | b"TGA") {
+            let codon_end = k + 3;
+            if codon_end <= rem {
+                return None;
+            }
+            let ext_bp = (codon_end - rem) as u64;
+            if ext_bp == 0 || ext_bp > MAX_3PRIME_STOP_EXTENSION {
+                return None;
+            }
+            match strand {
+                Strand::Forward => {
+                    let last = sorted_exons.last_mut()?;
+                    let new_end = last.end.saturating_add(ext_bp);
+                    if new_end > genome_seq.len() as u64 {
+                        return None;
+                    }
+                    last.end = new_end;
+                }
+                Strand::Reverse => {
+                    let first = sorted_exons.first_mut()?;
+                    if first.start <= ext_bp {
+                        return None;
+                    }
+                    first.start -= ext_bp;
+                }
+                Strand::Unknown => return None,
+            }
+            let new_start = sorted_exons.first()?.start;
+            let new_end = sorted_exons.last()?.end;
+            if existing.overlaps(new_start, new_end, check_strand) {
+                return None;
+            }
+            return Some((sorted_exons, open_start, tx_seq.len() + ext_bp as usize));
+        }
+        k += 3;
+    }
+
+    None
+}
+
+fn best_orf_for_orientation(
+    base_exons: &[Exon],
+    strand: Strand,
+    oriented_seq: &str,
+    min_orf_len: usize,
+    ext_ctx: &OrfExtensionCtx<'_>,
+) -> Option<(Vec<Exon>, Strand, usize, usize)> {
+    let complete = find_longest_orf(oriented_seq).filter(|&(s, e)| e - s >= min_orf_len);
+    let complete_len = complete.map_or(0, |(s, e)| e - s);
+
+    if let Some(open_start) = find_longest_open_orf(oriented_seq) {
+        let open_len = oriented_seq.len() - open_start;
+        if open_len >= min_orf_len && open_len > complete_len {
+            if let Some((ext_exons, s, e)) =
+                try_extend_3prime_to_stop(base_exons, strand, oriented_seq, open_start, ext_ctx)
+            {
+                return Some((ext_exons, strand, s, e));
+            }
+        }
+    }
+
+    complete.map(|(s, e)| (base_exons.to_vec(), strand, s, e))
+}
+
 fn candidate_to_gene_model(
     candidate: NovelGeneCandidate,
     config: &RefinementConfig,
     genome: &Genome,
+    existing: &ExistingIntervals,
+    overlap_check_strand: Strand,
 ) -> Result<Option<(GeneModel, f64, u64)>> {
     let min_orf_len = DEFAULT_MIN_NOVEL_ORF_LEN.min(config.min_novel_gene_length as usize);
     let fwd_seq = match extract_spliced_sequence(&candidate.exons, &candidate.chromosome, genome) {
         Some(s) => s,
         None => return Ok(None),
     };
+    let ext_ctx = OrfExtensionCtx {
+        chromosome: &candidate.chromosome,
+        genome,
+        existing,
+        check_strand: overlap_check_strand,
+    };
 
-    let (resolved_strand, orf_start, orf_end) = match candidate.strand {
-        Strand::Forward => match find_longest_orf(&fwd_seq) {
-            Some((s, e)) if e - s >= min_orf_len => (Strand::Forward, s, e),
-            _ => return Ok(None),
-        },
+    let best = match candidate.strand {
+        Strand::Forward => best_orf_for_orientation(
+            &candidate.exons,
+            Strand::Forward,
+            &fwd_seq,
+            min_orf_len,
+            &ext_ctx,
+        ),
         Strand::Reverse => {
             let rev_seq = reverse_complement_str(&fwd_seq);
-            match find_longest_orf(&rev_seq) {
-                Some((s, e)) if e - s >= min_orf_len => (Strand::Reverse, s, e),
-                _ => return Ok(None),
-            }
+            best_orf_for_orientation(
+                &candidate.exons,
+                Strand::Reverse,
+                &rev_seq,
+                min_orf_len,
+                &ext_ctx,
+            )
         }
         Strand::Unknown => {
-            let fwd_orf = find_longest_orf(&fwd_seq).filter(|&(s, e)| e - s >= min_orf_len);
+            let fwd_best = best_orf_for_orientation(
+                &candidate.exons,
+                Strand::Forward,
+                &fwd_seq,
+                min_orf_len,
+                &ext_ctx,
+            );
             let rev_seq = reverse_complement_str(&fwd_seq);
-            let rev_orf = find_longest_orf(&rev_seq).filter(|&(s, e)| e - s >= min_orf_len);
-            match (fwd_orf, rev_orf) {
-                (Some((fs, fe)), Some((rs, re))) => {
-                    if re - rs > fe - fs {
-                        (Strand::Reverse, rs, re)
+            let rev_best = best_orf_for_orientation(
+                &candidate.exons,
+                Strand::Reverse,
+                &rev_seq,
+                min_orf_len,
+                &ext_ctx,
+            );
+            match (fwd_best, rev_best) {
+                (Some(f), Some(r)) => {
+                    if r.3 - r.2 > f.3 - f.2 {
+                        Some(r)
                     } else {
-                        (Strand::Forward, fs, fe)
+                        Some(f)
                     }
                 }
-                (Some((fs, fe)), None) => (Strand::Forward, fs, fe),
-                (None, Some((rs, re))) => (Strand::Reverse, rs, re),
-                (None, None) => return Ok(None),
+                (Some(f), None) => Some(f),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
             }
         }
     };
 
-    let mut exons = candidate.exons;
+    let Some((mut exons, resolved_strand, orf_start, orf_end)) = best else {
+        return Ok(None);
+    };
     exons.sort_by_key(|e| e.start);
 
     let mut cds_regions =
@@ -964,6 +1193,7 @@ struct ChannelCtx<'a> {
     existing: &'a ExistingIntervals,
     config: &'a RefinementConfig,
     genome: &'a Genome,
+    opp_islands: Option<&'a [CoverageIsland]>,
 }
 
 fn process_channel(
@@ -978,6 +1208,7 @@ fn process_channel(
         existing,
         config,
         genome,
+        opp_islands,
     } = ctx;
     if islands.is_empty() {
         return Ok(Vec::new());
@@ -1159,17 +1390,36 @@ fn process_channel(
             if sub_islands.is_empty() {
                 continue;
             }
-            let assembled =
-                assemble_locus_exons(&sub_islands, sub_junctions, config.min_exon_length);
+            let min_internal_exon_len = if config.validate_splice_sites {
+                config
+                    .min_exon_length
+                    .min(MIN_INTERNAL_MICRO_EXON_VALIDATED)
+            } else {
+                config
+                    .min_exon_length
+                    .min(MIN_INTERNAL_MICRO_EXON_UNVALIDATED)
+            };
+            let assembled = assemble_locus_exons(
+                &sub_islands,
+                sub_junctions,
+                config.min_exon_length,
+                min_internal_exon_len,
+            );
             for (exons, chain_junctions) in assembled {
                 if exons.is_empty() {
                     continue;
                 }
-                if exons.iter().any(|e| {
+                let last_idx = exons.len() - 1;
+                if exons.iter().enumerate().any(|(i, e)| {
+                    let min_len = if i == 0 || i == last_idx {
+                        config.min_exon_length
+                    } else {
+                        min_internal_exon_len
+                    };
                     e.start == 0
                         || e.start > e.end
                         || e.end > chrom_len
-                        || e.end - e.start + 1 < config.min_exon_length
+                        || e.end - e.start + 1 < min_len
                 }) {
                     continue;
                 }
@@ -1181,6 +1431,17 @@ fn process_channel(
                 let (mean_cov, median_cov) = coverage_stats_for_exons(&sub_islands, &exons);
                 if median_cov < config.min_novel_gene_coverage {
                     continue;
+                }
+
+                if let Some(opp) = opp_islands {
+                    if chain_junctions.is_empty() || !config.validate_splice_sites {
+                        let (opp_mean, _) = coverage_stats_for_exons(opp, &exons);
+                        if opp_mean > 0.0
+                            && (mean_cov / (mean_cov + opp_mean)) < MIN_STRAND_DOMINANCE
+                        {
+                            continue;
+                        }
+                    }
                 }
 
                 let start = exons.first().unwrap().start;
@@ -1204,7 +1465,9 @@ fn process_channel(
                     coverage: mean_cov,
                 };
 
-                if let Some(model) = candidate_to_gene_model(candidate, config, genome)? {
+                if let Some(model) =
+                    candidate_to_gene_model(candidate, config, genome, existing, locus_strand)?
+                {
                     accepted.push(model);
                 }
             }
@@ -1321,31 +1584,50 @@ fn detect_novel_genes_on_chromosome(
     )?;
 
     let existing = ExistingIntervals::from_genes(existing_genes, chromosome);
-    let channel_ctx = ChannelCtx {
-        chromosome,
-        chrom_len,
-        existing: &existing,
-        config,
-        genome,
-    };
     let mut accepted = Vec::new();
 
     if stranded {
+        let fwd_islands = fwd_cov.finish();
+        let rev_islands = rev_cov.finish();
+        let fwd_ctx = ChannelCtx {
+            chromosome,
+            chrom_len,
+            existing: &existing,
+            config,
+            genome,
+            opp_islands: Some(&rev_islands),
+        };
+        let rev_ctx = ChannelCtx {
+            chromosome,
+            chrom_len,
+            existing: &existing,
+            config,
+            genome,
+            opp_islands: Some(&fwd_islands),
+        };
         accepted.extend(process_channel(
-            &channel_ctx,
+            &fwd_ctx,
             Strand::Forward,
-            fwd_cov.finish(),
+            fwd_islands.clone(),
             fwd_junctions,
         )?);
         accepted.extend(process_channel(
-            &channel_ctx,
+            &rev_ctx,
             Strand::Reverse,
-            rev_cov.finish(),
+            rev_islands,
             rev_junctions,
         )?);
     } else {
+        let unk_ctx = ChannelCtx {
+            chromosome,
+            chrom_len,
+            existing: &existing,
+            config,
+            genome,
+            opp_islands: None,
+        };
         accepted.extend(process_channel(
-            &channel_ctx,
+            &unk_ctx,
             Strand::Unknown,
             unk_cov.finish(),
             unk_junctions,
@@ -1356,7 +1638,7 @@ fn detect_novel_genes_on_chromosome(
 }
 
 /// Detect novel multi-exon and intronless genes across all chromosomes in parallel.
-pub(crate) fn detect_novel_genes(
+pub fn detect_novel_genes(
     config: &RefinementConfig,
     contig_map: &HashMap<String, String>,
     existing_genes: &[GeneModel],
@@ -1553,7 +1835,7 @@ mod tests {
             },
         ];
 
-        let assembled = assemble_locus_exons(&islands, junctions, 50);
+        let assembled = assemble_locus_exons(&islands, junctions, 50, 3);
         assert_eq!(assembled.len(), 1);
         let (exons, used_j) = &assembled[0];
         assert_eq!(
@@ -1562,6 +1844,63 @@ mod tests {
         );
         assert_eq!(used_j.len(), 2);
         assert_eq!(used_j[0].acceptor_pos, 260);
+
+        // Micro-exon (12 bp: 260..=271) retained when min_internal_exon_length=3, min_terminal=50
+        let micro_islands = vec![
+            CoverageIsland {
+                start: 100,
+                end: 199,
+                runs: vec![CoverageRun {
+                    start: 100,
+                    end: 199,
+                    depth: 12,
+                }],
+            },
+            CoverageIsland {
+                start: 260,
+                end: 271,
+                runs: vec![CoverageRun {
+                    start: 260,
+                    end: 271,
+                    depth: 12,
+                }],
+            },
+            CoverageIsland {
+                start: 332,
+                end: 431,
+                runs: vec![CoverageRun {
+                    start: 332,
+                    end: 431,
+                    depth: 12,
+                }],
+            },
+        ];
+        let micro_junctions = vec![
+            SpliceJunction {
+                chromosome: "chr1".to_string(),
+                donor_pos: 199,
+                acceptor_pos: 260,
+                strand: Strand::Forward,
+                support_count: 8,
+            },
+            SpliceJunction {
+                chromosome: "chr1".to_string(),
+                donor_pos: 271,
+                acceptor_pos: 332,
+                strand: Strand::Forward,
+                support_count: 8,
+            },
+        ];
+        let micro_assembled = assemble_locus_exons(&micro_islands, micro_junctions, 50, 3);
+        assert_eq!(micro_assembled.len(), 1);
+        assert_eq!(
+            micro_assembled[0]
+                .0
+                .iter()
+                .map(|e| (e.start, e.end))
+                .collect::<Vec<_>>(),
+            vec![(100, 199), (260, 271), (332, 431)]
+        );
     }
 
     #[test]
@@ -1604,5 +1943,74 @@ mod tests {
         let rev3 = rev3.unwrap();
         assert_eq!((rev5[0].start, rev5[0].end), (171, 200));
         assert_eq!((rev3[0].start, rev3[0].end), (10, 29));
+    }
+
+    #[test]
+    fn test_3prime_open_orf_stop_completion_forward_and_reverse() {
+        use crate::types::GenomeSequence;
+
+        // 240 bp complete ORF: ATG + 78*GCA + TAA
+        let mut orf = Vec::with_capacity(240);
+        orf.extend_from_slice(b"ATG");
+        for _ in 0..78 {
+            orf.extend_from_slice(b"GCA");
+        }
+        orf.extend_from_slice(b"TAA");
+
+        // Forward strand: exon covers first 180 bp of ORF (missing last 60 bp incl. TAA)
+        let mut fwd_chrom = vec![b'C'; 500];
+        fwd_chrom[100..340].copy_from_slice(&orf);
+        let mut genome = Genome::new();
+        genome.add_sequence(GenomeSequence {
+            id: "chr1".to_string(),
+            description: None,
+            sequence: fwd_chrom,
+        });
+        let existing = ExistingIntervals::default();
+        let fwd_exons = vec![Exon {
+            start: 101,
+            end: 280, // 180 bp covered, stop ends at 340
+            id: None,
+        }];
+        let fwd_seq = extract_spliced_sequence(&fwd_exons, "chr1", &genome).unwrap();
+        let open_start = find_longest_open_orf(&fwd_seq).unwrap();
+        assert_eq!(open_start, 0);
+        let fwd_ctx = OrfExtensionCtx {
+            chromosome: "chr1",
+            genome: &genome,
+            existing: &existing,
+            check_strand: Strand::Forward,
+        };
+        let (ext, s, e) =
+            try_extend_3prime_to_stop(&fwd_exons, Strand::Forward, &fwd_seq, open_start, &fwd_ctx)
+                .unwrap();
+        assert_eq!((ext[0].start, ext[0].end), (101, 340));
+        assert_eq!((s, e), (0, 240));
+
+        // Reverse strand: full RC ORF at 101..=340, covered exon only 161..=340 (missing 60 bp 3' tail)
+        let rev_orf = crate::types::reverse_complement_bytes(&orf);
+        let mut rev_chrom = vec![b'C'; 500];
+        rev_chrom[100..340].copy_from_slice(&rev_orf);
+        genome.sequences.get_mut("chr1").unwrap().sequence = rev_chrom;
+        let rev_exons = vec![Exon {
+            start: 161,
+            end: 340,
+            id: None,
+        }];
+        let rev_seq =
+            reverse_complement_str(&extract_spliced_sequence(&rev_exons, "chr1", &genome).unwrap());
+        let rev_open = find_longest_open_orf(&rev_seq).unwrap();
+        assert_eq!(rev_open, 0);
+        let rev_ctx = OrfExtensionCtx {
+            chromosome: "chr1",
+            genome: &genome,
+            existing: &existing,
+            check_strand: Strand::Reverse,
+        };
+        let (rev_ext, rs, re) =
+            try_extend_3prime_to_stop(&rev_exons, Strand::Reverse, &rev_seq, rev_open, &rev_ctx)
+                .unwrap();
+        assert_eq!((rev_ext[0].start, rev_ext[0].end), (101, 340));
+        assert_eq!((rs, re), (0, 240));
     }
 }

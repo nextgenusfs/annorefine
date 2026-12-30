@@ -37,6 +37,7 @@ Example usage:
 
 from ._annorefine import (
     refine_annotations,
+    denovo_predict,
     bam2hints_convert,
     join_hints,
     filter_hints,
@@ -57,6 +58,8 @@ __description__ = "Genome annotation refinement using RNA-seq data"
 __all__ = [
     "refine",
     "refine_annotations",
+    "denovo",
+    "denovo_predict",
     "bam2hints",
     "bam2hints_convert",
     "join_hints",
@@ -156,6 +159,72 @@ def refine(
         gff3_file=gff3_file,
         bam_file=bam_file,
         output_file=output_file,
+        config=config,
+        threads=threads,
+        contig_map=contig_map if contig_map is not None else {},
+    )
+
+
+def denovo(
+    fasta_file: str,
+    bam_file: str,
+    output_file: str,
+    *,
+    gff3_file: str = None,
+    min_coverage: int = 5,
+    min_splice_support: int = 3,
+    min_novel_gene_coverage: int = 10,
+    min_novel_gene_length: int = 300,
+    min_exon_length: int = 50,
+    validate_splice_sites: bool = True,
+    strand_bias_threshold: float = 0.65,
+    max_reads_for_strand_detection: int = 10000,
+    library_type: str = "auto",
+    contig_map: dict = None,
+    threads: int = None,
+) -> dict:
+    """
+    Predict de novo gene models directly from RNA-seq alignments.
+
+    Args:
+        fasta_file: Path to genome FASTA file
+        bam_file: Path to sorted and indexed RNA-seq BAM file
+        output_file: Path for output GFF3 containing predicted de novo genes
+        gff3_file: Optional path to existing GFF3 annotations to exclude (also used when library_type="auto")
+        min_coverage: Minimum coverage for exon/UTR island boundaries
+        min_splice_support: Minimum reads supporting splice junctions
+        min_novel_gene_coverage: Minimum median exonic coverage for novel genes
+        min_novel_gene_length: Minimum spliced transcript length for novel genes (bp)
+        min_exon_length: Minimum exon length (bp)
+        validate_splice_sites: Validate canonical splice sites
+        strand_bias_threshold: Threshold for detecting stranded RNA-seq (0.5-1.0)
+        max_reads_for_strand_detection: Maximum reads to sample for strand detection
+        library_type: Library strandedness ("auto", "F", "R", "U", "FR", "RF", "UU")
+        contig_map: Dictionary mapping FASTA/GFF3 contig names to BAM contig names
+        threads: Number of threads (None for auto-detect)
+
+    Returns:
+        Dictionary with prediction statistics and gene models
+    """
+    config = RefinementConfig(
+        min_coverage=min_coverage,
+        min_splice_support=min_splice_support,
+        max_utr_extension=0,
+        enable_novel_gene_detection=True,
+        min_novel_gene_coverage=min_novel_gene_coverage,
+        min_novel_gene_length=min_novel_gene_length,
+        min_exon_length=min_exon_length,
+        validate_splice_sites=validate_splice_sites,
+        strand_bias_threshold=strand_bias_threshold,
+        max_reads_for_strand_detection=max_reads_for_strand_detection,
+        library_type=library_type,
+    )
+
+    return denovo_predict(
+        fasta_file=fasta_file,
+        bam_file=bam_file,
+        output_file=output_file,
+        gff3_file=gff3_file,
         config=config,
         threads=threads,
         contig_map=contig_map if contig_map is not None else {},

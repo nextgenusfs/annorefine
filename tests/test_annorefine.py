@@ -507,6 +507,84 @@ class TestAnnoRefine:
         ]
         assert exon_coords == [(101, 260), (321, 480), (701, 1020)]
 
+    def test_denovo_standalone_and_with_existing_gff3(self, tmp_path):
+        """Test standalone annorefine.denovo() without and with exclusion GFF3."""
+        seq = bytearray(b"C" * 1600)
+        orf = b"ATG" + b"GCA" * 78 + b"TAA"  # 240 bp complete ORF
+
+        # 2-exon '+' gene: 101..=260, intron 261..=320 (GT-AG), 321..=480
+        seq[140:260] = orf[:120]
+        seq[260:262] = b"GT"
+        seq[318:320] = b"AG"
+        seq[320:440] = orf[120:]
+
+        # Intronless '+' gene: 701..=1020 (CDS 731..=970)
+        seq[730:970] = orf
+
+        fasta_path = tmp_path / "genome.fa"
+        fasta_path.write_text(f">chr1\n{seq.decode()}\n")
+
+        bam_path = tmp_path / "reads.bam"
+        out_pure = tmp_path / "denovo_pure.gff3"
+        out_excl = tmp_path / "denovo_excl.gff3"
+        existing_gff = tmp_path / "existing.gff3"
+        existing_gff.write_text(
+            "##gff-version 3\n"
+            "chr1\ttest\tgene\t701\t1020\t.\t+\t.\tID=g_exist\n"
+            "chr1\ttest\tmRNA\t701\t1020\t.\t+\t.\tID=t_exist;Parent=g_exist\n"
+            "chr1\ttest\texon\t701\t1020\t.\t+\t.\tID=e_exist;Parent=t_exist\n"
+            "chr1\ttest\tCDS\t731\t970\t.\t+\t0\tID=c_exist;Parent=t_exist\n"
+        )
+
+        records = []
+        for i in range(12):
+            records.append(
+                _bam_record(
+                    f"m{i}".encode(),
+                    0,
+                    100,
+                    0x1 | 0x10 | 0x40,
+                    60,
+                    [(160, "M"), (60, "N"), (160, "M")],
+                )
+            )
+            records.append(
+                _bam_record(
+                    f"s{i}".encode(), 0, 700, 0x1 | 0x10 | 0x40, 60, [(320, "M")]
+                )
+            )
+        _write_indexed_bam(bam_path, [("chr1", 1600)], records)
+
+        # Pure de novo (no gff3_file)
+        res_pure = annorefine.denovo(
+            fasta_file=str(fasta_path),
+            bam_file=str(bam_path),
+            output_file=str(out_pure),
+            library_type="RF",
+        )
+        assert res_pure["novel_genes_detected"] == 2
+        assert res_pure["multi_exon_genes"] == 1
+        assert res_pure["single_exon_genes"] == 1
+        assert res_pure["library_type"] == "RF"
+        assert len(res_pure["gene_models"]) == 2
+        assert out_pure.stat().st_size > 0
+
+        # With existing GFF3 exclusion and library_type="auto"
+        res_excl = annorefine.denovo(
+            fasta_file=str(fasta_path),
+            bam_file=str(bam_path),
+            output_file=str(out_excl),
+            gff3_file=str(existing_gff),
+            library_type="auto",
+        )
+        assert res_excl["novel_genes_detected"] == 1
+        assert res_excl["multi_exon_genes"] == 1
+        assert res_excl["single_exon_genes"] == 0
+        assert res_excl["library_type"] == "RF"
+        gff_text = out_excl.read_text()
+        assert "g_exist" not in gff_text
+        assert "novel_chr1_101_480_plus" in gff_text
+
 
 if __name__ == "__main__":
     pytest.main([__file__])
