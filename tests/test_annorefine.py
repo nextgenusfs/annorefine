@@ -445,6 +445,68 @@ class TestAnnoRefine:
         assert config.strand_bias_threshold == 0.8
         assert config.max_reads_for_strand_detection == 5000
 
+    def test_refine_novel_gene_detection_multi_exon_and_intronless(self, tmp_path):
+        """End-to-end Python test for novel multi-exon and intronless gene model building."""
+        seq = bytearray(b"C" * 1600)
+        orf = b"ATG" + b"GCA" * 78 + b"TAA"  # 240 bp complete ORF
+
+        # Novel 2-exon '+' gene: 101..=260, intron 261..=320 (GT-AG), 321..=480
+        seq[140:260] = orf[:120]
+        seq[260:262] = b"GT"
+        seq[318:320] = b"AG"
+        seq[320:440] = orf[120:]
+
+        # Novel intronless '+' gene: 701..=1020 (CDS 731..=970)
+        seq[730:970] = orf
+
+        fasta_path = tmp_path / "genome.fa"
+        fasta_path.write_text(f">chr1\n{seq.decode()}\n")
+
+        gff_path = tmp_path / "empty.gff3"
+        gff_path.write_text("##gff-version 3\n")
+
+        bam_path = tmp_path / "reads.bam"
+        out_path = tmp_path / "refined.gff3"
+
+        records = []
+        for i in range(12):
+            # PairedRF R1 reverse => Forward transcript strand
+            records.append(
+                _bam_record(
+                    f"m{i}".encode(), 0, 100, 0x1 | 0x10 | 0x40, 60, [(160, "M"), (60, "N"), (160, "M")]
+                )
+            )
+            records.append(
+                _bam_record(
+                    f"s{i}".encode(), 0, 700, 0x1 | 0x10 | 0x40, 60, [(320, "M")]
+                )
+            )
+        _write_indexed_bam(bam_path, [("chr1", 1600)], records)
+
+        result = annorefine.refine(
+            fasta_file=str(fasta_path),
+            gff3_file=str(gff_path),
+            bam_file=str(bam_path),
+            output_file=str(out_path),
+            enable_novel_gene_detection=True,
+            min_novel_gene_coverage=10,
+            min_novel_gene_length=300,
+            min_exon_length=50,
+            library_type="RF",
+        )
+        assert result["novel_genes_detected"] == 2
+        gff_lines = [l for l in out_path.read_text().splitlines() if not l.startswith("#")]
+        feature_types = {l.split("\t")[2] for l in gff_lines}
+        assert {"gene", "mRNA", "exon", "CDS", "five_prime_UTR", "three_prime_UTR"}.issubset(
+            feature_types
+        )
+        exon_coords = [
+            (int(cols[3]), int(cols[4]))
+            for l in gff_lines
+            if (cols := l.split("\t"))[2] == "exon"
+        ]
+        assert exon_coords == [(101, 260), (321, 480), (701, 1020)]
+
 
 if __name__ == "__main__":
     pytest.main([__file__])

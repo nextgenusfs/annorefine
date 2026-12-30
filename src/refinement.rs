@@ -4,9 +4,8 @@ use crate::bam::{library_type_from_strand_bias, BamReader};
 use crate::logging::{log_gene_model_changes, log_splice_junction_refinement, log_utr_extension};
 use crate::translation::{validate_cds, GeneticCode};
 use crate::types::{
-    reverse_complement_str, AlignmentCluster, AnnoRefineError, CdsRegion, Exon, GeneModel, Genome,
-    GenomicInterval, LibraryType, RefinementConfig, Result, SpliceJunction, Strand, StrandBias,
-    Transcript,
+    reverse_complement_str, AnnoRefineError, CdsRegion, Exon, GeneModel, Genome, GenomicInterval,
+    LibraryType, RefinementConfig, Result, SpliceJunction, Strand, StrandBias, Transcript,
 };
 
 use log::{debug, info, warn};
@@ -1610,315 +1609,19 @@ impl RefinementEngine {
         genome: &Genome,
         effective_library_type: LibraryType,
     ) -> Result<Vec<GeneModel>> {
-        info!("Scanning for novel gene candidates...");
-
-        let mut bam_reader = BamReader::new(bam_file_path)?;
-        let mut novel_genes = Vec::new();
-
-        for chromosome in &genome.sequence_order {
-            let Some(sequence) = genome.sequences.get(chromosome) else {
-                continue;
-            };
-            debug!("Scanning chromosome {} for novel genes", chromosome);
-
-            let existing_intervals = self.get_existing_gene_intervals(existing_genes, chromosome);
-
-            let alignment_clusters = self.find_alignment_clusters(
-                &mut bam_reader,
-                chromosome,
-                sequence.sequence.len() as u64,
-                &existing_intervals,
-                genome,
-                effective_library_type,
-            )?;
-
-            for cluster in alignment_clusters {
-                if let Some(gene_candidate) = self.cluster_to_gene_candidate(cluster, genome)? {
-                    novel_genes.push(gene_candidate);
-                }
-            }
-        }
-
-        info!(
-            "Novel gene detection complete: {} candidates found",
-            novel_genes.len()
-        );
-        Ok(novel_genes)
-    }
-
-    /// Get intervals covered by existing genes on a chromosome
-    fn get_existing_gene_intervals(
-        &self,
-        genes: &[GeneModel],
-        chromosome: &str,
-    ) -> Vec<GenomicInterval> {
-        genes
-            .iter()
-            .filter(|gene| gene.chromosome == chromosome)
-            .map(|gene| gene.interval())
-            .collect()
-    }
-
-    /// Find clusters of supported novel splice junctions across both strands
-    fn find_alignment_clusters(
-        &self,
-        bam_reader: &mut BamReader,
-        chromosome: &str,
-        chromosome_length: u64,
-        existing_intervals: &[GenomicInterval],
-        genome: &Genome,
-        effective_library_type: LibraryType,
-    ) -> Result<Vec<AlignmentCluster>> {
-        if chromosome_length == 0 {
-            return Ok(Vec::new());
-        }
-
-        let bam_chrom = self.bam_contig(chromosome);
-        let region = GenomicInterval {
-            chromosome: bam_chrom.to_string(),
-            start: 1,
-            end: chromosome_length,
-            strand: Strand::Unknown,
-        };
-        let splice_junctions = bam_reader
-            .get_splice_junctions_in_region_with_library_type(&region, effective_library_type)?;
-
-        let mut novel_junctions = Vec::new();
-        for mut junction in splice_junctions {
-            if junction.support_count < self.config.min_splice_support {
-                continue;
-            }
-            if self.junction_overlaps_existing_genes(&junction, existing_intervals) {
-                continue;
-            }
-
-            if self.config.validate_splice_sites {
-                if junction.strand == Strand::Unknown {
-                    let fwd = validate_splice_sites(
-                        junction.donor_pos,
-                        junction.acceptor_pos,
-                        Strand::Forward,
-                        chromosome,
-                        genome,
-                    );
-                    let rev = validate_splice_sites(
-                        junction.donor_pos,
-                        junction.acceptor_pos,
-                        Strand::Reverse,
-                        chromosome,
-                        genome,
-                    );
-                    match (fwd, rev) {
-                        (true, false) => junction.strand = Strand::Forward,
-                        (false, true) => junction.strand = Strand::Reverse,
-                        _ => continue,
-                    }
-                } else if !validate_splice_sites(
-                    junction.donor_pos,
-                    junction.acceptor_pos,
-                    junction.strand,
-                    chromosome,
-                    genome,
-                ) {
-                    continue;
-                }
-            }
-
-            junction.chromosome = chromosome.to_string();
-            novel_junctions.push(junction);
-        }
-
-        let mut clusters: Vec<AlignmentCluster> = novel_junctions
-            .into_iter()
-            .map(|junction| AlignmentCluster {
-                chromosome: chromosome.to_string(),
-                start: junction.donor_pos.min(junction.acceptor_pos),
-                end: junction.donor_pos.max(junction.acceptor_pos),
-                strand: junction.strand,
-                alignment_count: junction.support_count,
-                splice_junctions: vec![junction],
-                coverage_profile: Vec::new(),
-            })
-            .collect();
-
-        clusters.sort_by_key(|c| (c.start, c.end, std::cmp::Reverse(c.alignment_count)));
-        let mut filtered_clusters = Vec::new();
-        let mut i = 0;
-
-        while i < clusters.len() {
-            let current = &clusters[i];
-            let mut best_cluster = current.clone();
-            let mut j = i + 1;
-
-            while j < clusters.len()
-                && clusters[j].start == current.start
-                && clusters[j].end == current.end
-            {
-                if clusters[j].alignment_count > best_cluster.alignment_count {
-                    best_cluster = clusters[j].clone();
-                }
-                j += 1;
-            }
-
-            filtered_clusters.push(best_cluster);
-            i = j;
-        }
-
-        Ok(filtered_clusters)
-    }
-
-    /// Check if a splice junction overlaps with existing gene intervals
-    fn junction_overlaps_existing_genes(
-        &self,
-        junction: &SpliceJunction,
-        existing_intervals: &[GenomicInterval],
-    ) -> bool {
-        let junction_start = junction.donor_pos.min(junction.acceptor_pos);
-        let junction_end = junction.donor_pos.max(junction.acceptor_pos);
-
-        existing_intervals
-            .iter()
-            .any(|interval| junction_start <= interval.end && junction_end >= interval.start)
-    }
-
-    /// Convert an alignment cluster to a gene candidate
-    fn cluster_to_gene_candidate(
-        &self,
-        cluster: AlignmentCluster,
-        genome: &Genome,
-    ) -> Result<Option<GeneModel>> {
-        if cluster.end.saturating_sub(cluster.start) + 1 < self.config.min_novel_gene_length {
-            return Ok(None);
-        }
-
-        let gene_id = format!(
-            "novel_{}_{}_{}_{}",
-            cluster.chromosome,
-            cluster.start,
-            cluster.end,
-            match cluster.strand {
-                Strand::Forward => "plus",
-                Strand::Reverse => "minus",
-                Strand::Unknown => "unknown",
-            }
-        );
-
-        let exon = Exon {
-            start: cluster.start,
-            end: cluster.end,
-            id: Some(format!("{}-T1.exon1", gene_id)),
-        };
-
-        let cds_regions = self.predict_cds_for_novel_gene(
-            &gene_id,
-            &cluster.chromosome,
-            std::slice::from_ref(&exon),
-            cluster.strand,
+        crate::novel_genes::detect_novel_genes(
+            &self.config,
+            &self.contig_map,
+            existing_genes,
+            bam_file_path,
             genome,
-        )?;
-
-        if cds_regions.is_empty() {
-            debug!("No valid CDS found for novel gene candidate {}", gene_id);
-            return Ok(None);
-        }
-
-        let transcript = Transcript {
-            id: format!("{}-T1", gene_id),
-            name: Some("Novel transcript".to_string()),
-            start: cluster.start,
-            end: cluster.end,
-            exons: vec![exon],
-            cds_regions,
-            five_prime_utr: None,
-            three_prime_utr: None,
-            original_attributes: HashMap::new(),
-        };
-
-        let mut original_cds_lengths = HashMap::new();
-        original_cds_lengths.insert(transcript.id.clone(), 0);
-
-        let gene_model = GeneModel {
-            id: gene_id,
-            name: Some("Novel gene".to_string()),
-            chromosome: cluster.chromosome,
-            start: cluster.start,
-            end: cluster.end,
-            strand: cluster.strand,
-            transcripts: vec![transcript],
-            original_attributes: HashMap::new(),
-            has_structural_changes: false,
-            original_cds_lengths,
-        };
-
-        Ok(Some(gene_model))
-    }
-
-    /// Predict CDS regions for a novel gene by finding the longest complete stopped ORF
-    fn predict_cds_for_novel_gene(
-        &self,
-        gene_id: &str,
-        chromosome: &str,
-        exons: &[Exon],
-        strand: Strand,
-        genome: &Genome,
-    ) -> Result<Vec<CdsRegion>> {
-        if exons.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let Some(genome_seq) = genome.sequences.get(chromosome) else {
-            debug!("Could not find chromosome sequence for {}", chromosome);
-            return Ok(Vec::new());
-        };
-
-        let mut transcript_seq = String::new();
-        for exon in exons {
-            if exon.start == 0 || exon.start > exon.end {
-                continue;
-            }
-            let start_idx = (exon.start - 1) as usize;
-            let end_idx = exon.end as usize;
-            if end_idx <= genome_seq.sequence.len() && start_idx < end_idx {
-                for &b in &genome_seq.sequence[start_idx..end_idx] {
-                    transcript_seq.push(b.to_ascii_uppercase() as char);
-                }
-            }
-        }
-
-        if transcript_seq.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        if strand == Strand::Reverse {
-            transcript_seq = reverse_complement_str(&transcript_seq);
-        }
-
-        if let Some((orf_start, orf_end)) = find_longest_orf(&transcript_seq) {
-            let orf_length = orf_end - orf_start;
-            if orf_length < 150 {
-                debug!(
-                    "ORF too short for novel gene {}: {} bp",
-                    gene_id, orf_length
-                );
-                return Ok(Vec::new());
-            }
-
-            let cds_regions =
-                self.transcript_to_genomic_coords(orf_start, orf_end, exons, strand)?;
-
-            info!(
-                "Predicted CDS for novel gene {}: {} bp ORF",
-                gene_id, orf_length
-            );
-            Ok(cds_regions)
-        } else {
-            debug!("No valid ORF found for novel gene {}", gene_id);
-            Ok(Vec::new())
-        }
+            effective_library_type,
+        )
     }
 
     /// Convert 0-based half-open transcript ORF coordinates `[transcript_start, transcript_end)`
     /// into 1-based inclusive genomic `CdsRegion`s with exact GFF3 phase values.
+    #[cfg(test)]
     pub(crate) fn transcript_to_genomic_coords(
         &self,
         transcript_start: usize,
@@ -1926,62 +1629,7 @@ impl RefinementEngine {
         exons: &[Exon],
         strand: Strand,
     ) -> Result<Vec<CdsRegion>> {
-        let mut sorted_exons: Vec<&Exon> = exons.iter().collect();
-        sorted_exons.sort_by_key(|e| e.start);
-
-        let iter: Vec<&Exon> = if strand == Strand::Reverse {
-            sorted_exons.into_iter().rev().collect()
-        } else {
-            sorted_exons
-        };
-
-        let mut cds_regions = Vec::new();
-        let mut transcript_pos = 0usize;
-        let mut cum_cds_len = 0usize;
-
-        for exon in iter {
-            let exon_length = (exon.end - exon.start + 1) as usize;
-            let exon_end_pos = transcript_pos + exon_length;
-
-            if transcript_pos < transcript_end && exon_end_pos > transcript_start {
-                let cds_start_in_exon = transcript_start.saturating_sub(transcript_pos);
-                let cds_end_in_exon = if exon_end_pos > transcript_end {
-                    transcript_end - transcript_pos
-                } else {
-                    exon_length
-                };
-
-                if cds_start_in_exon < cds_end_in_exon {
-                    let (genomic_start, genomic_end) = if strand == Strand::Reverse {
-                        let g_end = exon.end - cds_start_in_exon as u64;
-                        let g_start = exon.end - (cds_end_in_exon - 1) as u64;
-                        (g_start, g_end)
-                    } else {
-                        let g_start = exon.start + cds_start_in_exon as u64;
-                        let g_end = exon.start + (cds_end_in_exon - 1) as u64;
-                        (g_start, g_end)
-                    };
-
-                    let phase = ((3 - (cum_cds_len % 3)) % 3) as u8;
-                    cds_regions.push(CdsRegion {
-                        start: genomic_start,
-                        end: genomic_end,
-                        phase: Some(phase),
-                        id: None,
-                    });
-
-                    cum_cds_len += cds_end_in_exon - cds_start_in_exon;
-                }
-            }
-
-            transcript_pos = exon_end_pos;
-        }
-
-        if strand == Strand::Reverse {
-            cds_regions.reverse();
-        }
-
-        Ok(cds_regions)
+        transcript_to_genomic_coords(transcript_start, transcript_end, exons, strand)
     }
 
     /// Re-predict CDS in a transcript model, requiring a valid complete ORF.
@@ -2016,7 +1664,7 @@ impl RefinementEngine {
             }
 
             let new_cds_regions =
-                self.transcript_to_genomic_coords(orf_start, orf_end, &transcript.exons, strand)?;
+                transcript_to_genomic_coords(orf_start, orf_end, &transcript.exons, strand)?;
 
             let mut candidate = transcript.clone();
             candidate.cds_regions = new_cds_regions.clone();
@@ -2110,8 +1758,74 @@ impl RefinementEngine {
     }
 }
 
+/// Convert 0-based half-open transcript ORF coordinates `[transcript_start, transcript_end)`
+/// into 1-based inclusive genomic `CdsRegion`s with exact GFF3 phase values.
+pub(crate) fn transcript_to_genomic_coords(
+    transcript_start: usize,
+    transcript_end: usize,
+    exons: &[Exon],
+    strand: Strand,
+) -> Result<Vec<CdsRegion>> {
+    let mut sorted_exons: Vec<&Exon> = exons.iter().collect();
+    sorted_exons.sort_by_key(|e| e.start);
+
+    let iter: Vec<&Exon> = if strand == Strand::Reverse {
+        sorted_exons.into_iter().rev().collect()
+    } else {
+        sorted_exons
+    };
+
+    let mut cds_regions = Vec::new();
+    let mut transcript_pos = 0usize;
+    let mut cum_cds_len = 0usize;
+
+    for exon in iter {
+        let exon_length = (exon.end - exon.start + 1) as usize;
+        let exon_end_pos = transcript_pos + exon_length;
+
+        if transcript_pos < transcript_end && exon_end_pos > transcript_start {
+            let cds_start_in_exon = transcript_start.saturating_sub(transcript_pos);
+            let cds_end_in_exon = if exon_end_pos > transcript_end {
+                transcript_end - transcript_pos
+            } else {
+                exon_length
+            };
+
+            if cds_start_in_exon < cds_end_in_exon {
+                let (genomic_start, genomic_end) = if strand == Strand::Reverse {
+                    let g_end = exon.end - cds_start_in_exon as u64;
+                    let g_start = exon.end - (cds_end_in_exon - 1) as u64;
+                    (g_start, g_end)
+                } else {
+                    let g_start = exon.start + cds_start_in_exon as u64;
+                    let g_end = exon.start + (cds_end_in_exon - 1) as u64;
+                    (g_start, g_end)
+                };
+
+                let phase = ((3 - (cum_cds_len % 3)) % 3) as u8;
+                cds_regions.push(CdsRegion {
+                    start: genomic_start,
+                    end: genomic_end,
+                    phase: Some(phase),
+                    id: None,
+                });
+
+                cum_cds_len += cds_end_in_exon - cds_start_in_exon;
+            }
+        }
+
+        transcript_pos = exon_end_pos;
+    }
+
+    if strand == Strand::Reverse {
+        cds_regions.reverse();
+    }
+
+    Ok(cds_regions)
+}
+
 /// Check that every CDS region lies completely inside at least one exon.
-fn cds_regions_within_exons(cds_regions: &[CdsRegion], exons: &[Exon]) -> bool {
+pub(crate) fn cds_regions_within_exons(cds_regions: &[CdsRegion], exons: &[Exon]) -> bool {
     cds_regions.iter().all(|cds| {
         exons
             .iter()
@@ -2170,7 +1884,11 @@ impl std::fmt::Display for RefinementSummary {
             self.transcripts_with_3utr_extension,
             self.transcripts_with_5utr_trimming,
             self.transcripts_with_3utr_trimming
-        )
+        )?;
+        if self.novel_genes_detected > 0 {
+            write!(f, ", Novel genes: {}", self.novel_genes_detected)?;
+        }
+        Ok(())
     }
 }
 

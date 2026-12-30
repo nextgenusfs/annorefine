@@ -925,3 +925,639 @@ fn test_splice_junction_utr_extension_adds_single_best_non_overlapping_exon() {
     assert_eq!((exons[1].start, exons[1].end), (321, 360));
     validate_gene_models(&genes).unwrap();
 }
+
+fn build_orf(total_bp: usize) -> Vec<u8> {
+    assert!(total_bp >= 6 && total_bp.is_multiple_of(3));
+    let mut seq = Vec::with_capacity(total_bp);
+    seq.extend_from_slice(b"ATG");
+    let middle_codons = (total_bp - 6) / 3;
+    for _ in 0..middle_codons {
+        seq.extend_from_slice(b"GCA");
+    }
+    seq.extend_from_slice(b"TAA");
+    seq
+}
+
+fn write_slice_1based(genome_seq: &mut [u8], start_1based: usize, data: &[u8]) {
+    genome_seq[start_1based - 1..start_1based - 1 + data.len()].copy_from_slice(data);
+}
+
+#[test]
+fn test_novel_genes_stranded_rf_multi_exon_intronless_antisense_and_missing_contig() {
+    let dir = tempdir().unwrap();
+    let bam_path = dir.path().join("novel_rf.bam");
+    let gff_out = dir.path().join("novel_rf_out.gff3");
+
+    let mut seq = vec![b'C'; 3200];
+
+    // 1. Existing '+' gene at 101..=500 (CDS 121..=480 -> 360 bp)
+    write_slice_1based(&mut seq, 121, &build_orf(360));
+
+    // 2. Novel antisense '-' gene overlapping existing '+' gene at 151..=450
+    //    3' UTR 151..=180, CDS 181..=420 (240 bp on '-'), 5' UTR 421..=450
+    let anti_cds_rc = reverse_complement_bytes(&build_orf(240));
+    write_slice_1based(&mut seq, 181, &anti_cds_rc);
+
+    // 3. Novel 3-exon '+' gene:
+    //    Exon 1: 601..=740 (140 bp; 5' UTR 601..=630, CDS 631..=740 = 110 bp, phase 0)
+    //    Intron 1: 741..=800 (60 bp, GT-AG)
+    //    Exon 2: 801..=910 (110 bp; CDS 801..=910 = 110 bp, phase 1)
+    //    Intron 2: 911..=980 (70 bp, GT-AG)
+    //    Exon 3: 981..=1120 (140 bp; CDS 981..=1081 = 101 bp, phase 2; 3' UTR 1082..=1120)
+    let fwd3_cds = build_orf(321); // 110 + 110 + 101 = 321 bp
+    write_slice_1based(&mut seq, 631, &fwd3_cds[..110]);
+    write_slice_1based(&mut seq, 741, b"GT");
+    write_slice_1based(&mut seq, 799, b"AG");
+    write_slice_1based(&mut seq, 801, &fwd3_cds[110..220]);
+    write_slice_1based(&mut seq, 911, b"GT");
+    write_slice_1based(&mut seq, 979, b"AG");
+    write_slice_1based(&mut seq, 981, &fwd3_cds[220..321]);
+
+    // 4. Novel 2-exon '-' gene:
+    //    Exon 2 (3' end): 1301..=1450 (150 bp; 3' UTR 1301..=1344, CDS 1345..=1450 = 106 bp, phase 1)
+    //    Intron: 1451..=1515 (65 bp, CT-AC)
+    //    Exon 1 (5' end): 1516..=1680 (165 bp; CDS 1516..=1649 = 134 bp, phase 0; 5' UTR 1650..=1680)
+    let rev2_cds = build_orf(240);
+    let rev2_ex1_rc = reverse_complement_bytes(&rev2_cds[..134]);
+    let rev2_ex2_rc = reverse_complement_bytes(&rev2_cds[134..240]);
+    write_slice_1based(&mut seq, 1345, &rev2_ex2_rc);
+    write_slice_1based(&mut seq, 1451, b"CT");
+    write_slice_1based(&mut seq, 1514, b"AC");
+    write_slice_1based(&mut seq, 1516, &rev2_ex1_rc);
+
+    // 5. Novel intronless '+' gene: 1901..=2220 (5' UTR 1901..=1930, CDS 1931..=2170, 3' UTR 2171..=2220)
+    write_slice_1based(&mut seq, 1931, &build_orf(240));
+
+    // 6. Low-coverage '+' locus: 2501..=2850 (depth 6 < min_novel_gene_coverage 10)
+    write_slice_1based(&mut seq, 2531, &build_orf(240));
+
+    let mut genome = Genome::new();
+    genome.add_sequence(GenomeSequence {
+        id: "chr1".to_string(),
+        description: None,
+        sequence: seq,
+    });
+    // Contig absent from BAM header must be skipped without error
+    genome.add_sequence(GenomeSequence {
+        id: "chr_unmapped".to_string(),
+        description: None,
+        sequence: vec![b'A'; 500],
+    });
+
+    // Under PairedRF: R1 reverse (0x1|0x10|0x40) => Forward; R2 forward (0x1|0x80) => Forward.
+    // Reverse transcript: R1 forward (0x1|0x40) => Reverse.
+    let mut records = Vec::new();
+    for i in 0..12 {
+        // Existing '+' gene
+        records.push(make_record(
+            format!("ex_{i}").as_bytes(),
+            0,
+            100,
+            CigarString(vec![Cigar::Match(400)]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+        // Novel antisense '-' gene
+        records.push(make_record(
+            format!("anti_{i}").as_bytes(),
+            0,
+            150,
+            CigarString(vec![Cigar::Match(300)]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+        // Novel 3-exon '+' gene
+        records.push(make_record(
+            format!("fwd3_{i}").as_bytes(),
+            0,
+            600,
+            CigarString(vec![
+                Cigar::Match(140),
+                Cigar::RefSkip(60),
+                Cigar::Match(110),
+                Cigar::RefSkip(70),
+                Cigar::Match(140),
+            ]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+        // Novel 2-exon '-' gene
+        records.push(make_record(
+            format!("rev2_{i}").as_bytes(),
+            0,
+            1300,
+            CigarString(vec![
+                Cigar::Match(150),
+                Cigar::RefSkip(65),
+                Cigar::Match(165),
+            ]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+        // Novel intronless '+' gene
+        records.push(make_record(
+            format!("intronless_{i}").as_bytes(),
+            0,
+            1900,
+            CigarString(vec![Cigar::Match(320)]),
+            0x1 | 0x80,
+            60,
+            None,
+        ));
+    }
+    // Low-coverage locus (6 reads -> above min_coverage 5, below min_novel_gene_coverage 10)
+    for i in 0..6 {
+        records.push(make_record(
+            format!("low_{i}").as_bytes(),
+            0,
+            2500,
+            CigarString(vec![Cigar::Match(350)]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+    }
+    write_indexed_bam(&bam_path, &[("chr1", 3200)], records);
+
+    let mut genes = vec![GeneModel {
+        id: "existing_1".to_string(),
+        name: None,
+        chromosome: "chr1".to_string(),
+        start: 101,
+        end: 500,
+        strand: Strand::Forward,
+        transcripts: vec![Transcript {
+            id: "existing_1-T1".to_string(),
+            name: None,
+            start: 101,
+            end: 500,
+            exons: vec![Exon {
+                id: None,
+                start: 101,
+                end: 500,
+            }],
+            cds_regions: vec![CdsRegion {
+                id: None,
+                start: 121,
+                end: 480,
+                phase: Some(0),
+            }],
+            five_prime_utr: None,
+            three_prime_utr: None,
+            original_attributes: HashMap::new(),
+        }],
+        original_attributes: HashMap::new(),
+        has_structural_changes: false,
+        original_cds_lengths: HashMap::from([("existing_1-T1".to_string(), 360)]),
+    }];
+
+    let config = RefinementConfig {
+        min_coverage: 5,
+        min_splice_support: 3,
+        enable_novel_gene_detection: true,
+        min_novel_gene_coverage: 10,
+        min_novel_gene_length: 300,
+        min_exon_length: 50,
+        validate_splice_sites: true,
+        library_type: LibraryType::PairedRF,
+        ..RefinementConfig::default()
+    };
+    let engine = RefinementEngine::new(config);
+    let summary = engine
+        .refine_gene_models_with_strand_bias(
+            &mut genes,
+            &bam_path,
+            &genome,
+            StrandBias::ReverseStranded,
+        )
+        .unwrap();
+
+    assert_eq!(summary.novel_genes_detected, 4);
+    assert_eq!(genes.len(), 5);
+    assert!(summary.to_string().contains("Novel genes: 4"));
+
+    let code = GeneticCode::standard();
+    let novel_by_start: HashMap<u64, &GeneModel> = genes
+        .iter()
+        .filter(|g| g.id.starts_with("novel_"))
+        .map(|g| (g.start, g))
+        .collect();
+
+    // Check antisense '-' gene
+    let anti = novel_by_start[&151];
+    assert_eq!(anti.strand, Strand::Reverse);
+    assert_eq!(anti.end, 450);
+    let anti_tx = &anti.transcripts[0];
+    assert_eq!(anti_tx.exons.len(), 1);
+    assert_eq!(
+        (anti_tx.cds_regions[0].start, anti_tx.cds_regions[0].end),
+        (181, 420)
+    );
+    assert!(anti_tx.five_prime_utr.is_some());
+    assert!(anti_tx.three_prime_utr.is_some());
+    assert!(
+        validate_cds(anti_tx, &genome, "chr1", Strand::Reverse, &code)
+            .unwrap()
+            .is_valid
+    );
+
+    // Check 3-exon '+' gene
+    let fwd3 = novel_by_start[&601];
+    assert_eq!(fwd3.strand, Strand::Forward);
+    let fwd3_tx = &fwd3.transcripts[0];
+    assert_eq!(
+        fwd3_tx
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(601, 740), (801, 910), (981, 1120)]
+    );
+    assert_eq!(
+        fwd3_tx
+            .cds_regions
+            .iter()
+            .map(|c| (c.start, c.end, c.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (631, 740, Some(0)),
+            (801, 910, Some(1)),
+            (981, 1081, Some(2))
+        ]
+    );
+    let f3_5 = fwd3_tx.five_prime_utr.as_ref().unwrap();
+    let f3_3 = fwd3_tx.three_prime_utr.as_ref().unwrap();
+    assert_eq!((f3_5[0].start, f3_5[0].end), (601, 630));
+    assert_eq!((f3_3[0].start, f3_3[0].end), (1082, 1120));
+    assert!(
+        validate_cds(fwd3_tx, &genome, "chr1", Strand::Forward, &code)
+            .unwrap()
+            .is_valid
+    );
+
+    // Check 2-exon '-' gene
+    let rev2 = novel_by_start[&1301];
+    assert_eq!(rev2.strand, Strand::Reverse);
+    let rev2_tx = &rev2.transcripts[0];
+    assert_eq!(
+        rev2_tx
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(1301, 1450), (1516, 1680)]
+    );
+    assert_eq!(
+        rev2_tx
+            .cds_regions
+            .iter()
+            .map(|c| (c.start, c.end, c.phase))
+            .collect::<Vec<_>>(),
+        vec![(1345, 1450, Some(1)), (1516, 1649, Some(0))]
+    );
+    let r2_5 = rev2_tx.five_prime_utr.as_ref().unwrap();
+    let r2_3 = rev2_tx.three_prime_utr.as_ref().unwrap();
+    assert_eq!((r2_5[0].start, r2_5[0].end), (1650, 1680));
+    assert_eq!((r2_3[0].start, r2_3[0].end), (1301, 1344));
+    assert!(
+        validate_cds(rev2_tx, &genome, "chr1", Strand::Reverse, &code)
+            .unwrap()
+            .is_valid
+    );
+
+    // Check intronless '+' gene
+    let intr = novel_by_start[&1901];
+    assert_eq!(intr.strand, Strand::Forward);
+    let intr_tx = &intr.transcripts[0];
+    assert_eq!(intr_tx.exons.len(), 1);
+    assert_eq!(
+        (intr_tx.cds_regions[0].start, intr_tx.cds_regions[0].end),
+        (1931, 2170)
+    );
+    assert!(intr_tx.five_prime_utr.is_some());
+    assert!(intr_tx.three_prime_utr.is_some());
+    assert!(
+        validate_cds(intr_tx, &genome, "chr1", Strand::Forward, &code)
+            .unwrap()
+            .is_valid
+    );
+
+    // Low-coverage locus must be absent
+    assert!(!novel_by_start.contains_key(&2501));
+
+    // Validate and roundtrip through Gff3Writer
+    validate_gene_models(&genes).unwrap();
+    let mut writer = Gff3Writer::new(&gff_out).unwrap();
+    writer.write_gene_models(&genes).unwrap();
+    let reparsed = parse_gff3_file(&gff_out).unwrap();
+    assert_eq!(reparsed.len(), 5);
+}
+
+#[test]
+fn test_novel_genes_unstranded_uu_orientations_convergent_split_and_no_duplicate() {
+    let dir = tempdir().unwrap();
+    let bam_path = dir.path().join("novel_uu.bam");
+
+    let mut seq = vec![b'C'; 2800];
+
+    // 1. Existing '+' gene at 101..=450 — must NOT generate duplicate antisense novel gene under UU
+    write_slice_1based(&mut seq, 131, &build_orf(240));
+
+    // 2. Multi-exon '-' gene oriented via CT-AC: 601..=760, intron 761..=820, 821..=980
+    let rev_multi = build_orf(240);
+    write_slice_1based(
+        &mut seq,
+        641,
+        &reverse_complement_bytes(&rev_multi[120..240]),
+    );
+    write_slice_1based(&mut seq, 761, b"CT");
+    write_slice_1based(&mut seq, 819, b"AC");
+    write_slice_1based(&mut seq, 821, &reverse_complement_bytes(&rev_multi[..120]));
+
+    // 3. Intronless '-' gene (no forward ORF): 1151..=1470, reverse CDS 1191..=1430
+    write_slice_1based(&mut seq, 1191, &reverse_complement_bytes(&build_orf(240)));
+
+    // 4. Convergent '+' (GT-AG) and '-' (CT-AC) spliced genes connected by a low-coverage bridge
+    //    '+' gene: 1701..=1860, intron 1861..=1920 (GT-AG), 1921..=2080
+    let conv_fwd = build_orf(240);
+    write_slice_1based(&mut seq, 1741, &conv_fwd[..120]);
+    write_slice_1based(&mut seq, 1861, b"GT");
+    write_slice_1based(&mut seq, 1919, b"AG");
+    write_slice_1based(&mut seq, 1921, &conv_fwd[120..240]);
+
+    //    '-' gene: 2101..=2260, intron 2261..=2320 (CT-AC), 2321..=2480
+    let conv_rev = build_orf(240);
+    write_slice_1based(
+        &mut seq,
+        2141,
+        &reverse_complement_bytes(&conv_rev[120..240]),
+    );
+    write_slice_1based(&mut seq, 2261, b"CT");
+    write_slice_1based(&mut seq, 2319, b"AC");
+    write_slice_1based(&mut seq, 2321, &reverse_complement_bytes(&conv_rev[..120]));
+
+    let mut genome = Genome::new();
+    genome.add_sequence(GenomeSequence {
+        id: "chr1".to_string(),
+        description: None,
+        sequence: seq,
+    });
+
+    let mut records = Vec::new();
+    for i in 0..12 {
+        records.push(make_record(
+            format!("ex_{i}").as_bytes(),
+            0,
+            100,
+            CigarString(vec![Cigar::Match(350)]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+        records.push(make_record(
+            format!("rm_{i}").as_bytes(),
+            0,
+            600,
+            CigarString(vec![
+                Cigar::Match(160),
+                Cigar::RefSkip(60),
+                Cigar::Match(160),
+            ]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+        records.push(make_record(
+            format!("ri_{i}").as_bytes(),
+            0,
+            1150,
+            CigarString(vec![Cigar::Match(320)]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+        records.push(make_record(
+            format!("cf_{i}").as_bytes(),
+            0,
+            1700,
+            CigarString(vec![
+                Cigar::Match(160),
+                Cigar::RefSkip(60),
+                Cigar::Match(160),
+            ]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+        records.push(make_record(
+            format!("cr_{i}").as_bytes(),
+            0,
+            2100,
+            CigarString(vec![
+                Cigar::Match(160),
+                Cigar::RefSkip(60),
+                Cigar::Match(160),
+            ]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+    }
+    // Depth-5 bridge merging convergent genes into one island (1701..=2480)
+    for i in 0..5 {
+        records.push(make_record(
+            format!("bridge_{i}").as_bytes(),
+            0,
+            2070,
+            CigarString(vec![Cigar::Match(45)]),
+            0x1 | 0x40,
+            60,
+            None,
+        ));
+    }
+    write_indexed_bam(&bam_path, &[("chr1", 2800)], records);
+
+    let mut genes = vec![GeneModel {
+        id: "existing_uu".to_string(),
+        name: None,
+        chromosome: "chr1".to_string(),
+        start: 101,
+        end: 450,
+        strand: Strand::Forward,
+        transcripts: vec![Transcript {
+            id: "existing_uu-T1".to_string(),
+            name: None,
+            start: 101,
+            end: 450,
+            exons: vec![Exon {
+                id: None,
+                start: 101,
+                end: 450,
+            }],
+            cds_regions: vec![CdsRegion {
+                id: None,
+                start: 131,
+                end: 370,
+                phase: Some(0),
+            }],
+            five_prime_utr: None,
+            three_prime_utr: None,
+            original_attributes: HashMap::new(),
+        }],
+        original_attributes: HashMap::new(),
+        has_structural_changes: false,
+        original_cds_lengths: HashMap::from([("existing_uu-T1".to_string(), 240)]),
+    }];
+
+    let config = RefinementConfig {
+        min_coverage: 5,
+        min_splice_support: 3,
+        enable_novel_gene_detection: true,
+        min_novel_gene_coverage: 10,
+        min_novel_gene_length: 300,
+        min_exon_length: 50,
+        validate_splice_sites: true,
+        library_type: LibraryType::PairedUnstranded,
+        ..RefinementConfig::default()
+    };
+    let engine = RefinementEngine::new(config);
+    let summary = engine
+        .refine_gene_models_with_strand_bias(&mut genes, &bam_path, &genome, StrandBias::Unstranded)
+        .unwrap();
+
+    assert_eq!(summary.novel_genes_detected, 4);
+    let novels: Vec<&GeneModel> = genes
+        .iter()
+        .filter(|g| g.id.starts_with("novel_"))
+        .collect();
+    assert!(novels.iter().all(|g| g.strand != Strand::Unknown));
+
+    let code = GeneticCode::standard();
+    for g in &novels {
+        assert!(
+            validate_cds(&g.transcripts[0], &genome, "chr1", g.strand, &code)
+                .unwrap()
+                .is_valid
+        );
+    }
+
+    // No duplicate overlapping existing_uu (101..=450)
+    assert!(novels.iter().all(|g| g.start > 450));
+    // Multi-exon '-' gene
+    let rm = novels.iter().find(|g| g.start == 601).unwrap();
+    assert_eq!(rm.strand, Strand::Reverse);
+    assert_eq!(rm.transcripts[0].exons.len(), 2);
+    // Intronless '-' gene resolved via reverse ORF
+    let ri = novels.iter().find(|g| g.start == 1151).unwrap();
+    assert_eq!(ri.strand, Strand::Reverse);
+    assert_eq!(ri.transcripts[0].exons.len(), 1);
+    // Convergent '+' and '-' genes split cleanly
+    let cf = novels.iter().find(|g| g.start == 1701).unwrap();
+    assert_eq!(cf.strand, Strand::Forward);
+    assert_eq!(cf.transcripts[0].exons.len(), 2);
+    let cr = novels.iter().find(|g| g.end == 2480).unwrap();
+    assert_eq!(cr.strand, Strand::Reverse);
+    assert_eq!(cr.transcripts[0].exons.len(), 2);
+    assert!(cf.end < cr.start);
+    validate_gene_models(&genes).unwrap();
+}
+
+#[test]
+fn test_novel_genes_contig_map_and_min_exon_length() {
+    let dir = tempdir().unwrap();
+    let bam_path = dir.path().join("novel_map.bam");
+
+    let mut seq = vec![b'C'; 1300];
+
+    // Locus 1: short 40 bp exon 1 (101..=140), intron 141..=200 (GT-AG), exon 2 201..=480 (280 bp)
+    // Total spliced len = 320 bp >= 300, but exon 1 < min_exon_length (50) and exon 2 alone < 300 -> must reject!
+    write_slice_1based(&mut seq, 141, b"GT");
+    write_slice_1based(&mut seq, 199, b"AG");
+    write_slice_1based(&mut seq, 211, &build_orf(240));
+
+    // Locus 2: valid 2-exon '+' gene (701..=860, intron 861..=920 GT-AG, 921..=1080)
+    let valid_orf = build_orf(240);
+    write_slice_1based(&mut seq, 741, &valid_orf[..120]);
+    write_slice_1based(&mut seq, 861, b"GT");
+    write_slice_1based(&mut seq, 919, b"AG");
+    write_slice_1based(&mut seq, 921, &valid_orf[120..240]);
+
+    let mut genome = Genome::new();
+    genome.add_sequence(GenomeSequence {
+        id: "chr1".to_string(),
+        description: None,
+        sequence: seq,
+    });
+
+    let mut records = Vec::new();
+    for i in 0..12 {
+        records.push(make_record(
+            format!("short_{i}").as_bytes(),
+            0,
+            100,
+            CigarString(vec![
+                Cigar::Match(40),
+                Cigar::RefSkip(60),
+                Cigar::Match(280),
+            ]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+        records.push(make_record(
+            format!("valid_{i}").as_bytes(),
+            0,
+            700,
+            CigarString(vec![
+                Cigar::Match(160),
+                Cigar::RefSkip(60),
+                Cigar::Match(160),
+            ]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+    }
+    write_indexed_bam(&bam_path, &[("NC_000001.1", 1300)], records);
+
+    let mut genes = Vec::new();
+    let config = RefinementConfig {
+        min_coverage: 5,
+        min_splice_support: 3,
+        enable_novel_gene_detection: true,
+        min_novel_gene_coverage: 10,
+        min_novel_gene_length: 300,
+        min_exon_length: 50,
+        validate_splice_sites: true,
+        library_type: LibraryType::PairedRF,
+        ..RefinementConfig::default()
+    };
+    let contig_map = HashMap::from([("chr1".to_string(), "NC_000001.1".to_string())]);
+    let engine = RefinementEngine::with_contig_map(config, contig_map);
+    let summary = engine
+        .refine_gene_models_with_strand_bias(
+            &mut genes,
+            &bam_path,
+            &genome,
+            StrandBias::ReverseStranded,
+        )
+        .unwrap();
+
+    assert_eq!(summary.novel_genes_detected, 1);
+    assert_eq!(genes.len(), 1);
+    assert_eq!(genes[0].chromosome, "chr1");
+    assert_eq!((genes[0].start, genes[0].end), (701, 1080));
+    assert_eq!(
+        genes[0].transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(701, 860), (921, 1080)]
+    );
+    validate_gene_models(&genes).unwrap();
+}

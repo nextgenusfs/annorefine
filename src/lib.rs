@@ -9,6 +9,7 @@ pub mod fasta;
 pub mod gff3;
 pub mod hints_output;
 pub mod logging;
+pub mod novel_genes;
 pub mod output;
 pub mod refinement;
 pub mod translation;

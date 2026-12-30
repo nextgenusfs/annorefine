@@ -287,13 +287,152 @@ impl BamReader {
         self.get_splice_junctions_in_region_with_library_type(region, LibraryType::Auto)
     }
 
+    /// Return true if `chromosome` exists in the BAM header.
+    pub fn has_chromosome(&self, chromosome: &str) -> bool {
+        self.header.tid(chromosome.as_bytes()).is_some()
+    }
+
+    /// Stream all valid primary alignments on `chromosome`, invoking `visitor(start_1based, tx_strand, record)`.
+    /// Returns `Ok(false)` if `chromosome` is not present in the BAM header.
+    pub fn visit_chromosome_records<F>(
+        &mut self,
+        chromosome: &str,
+        library_type: LibraryType,
+        mut visitor: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(u64, Strand, &bam::Record),
+    {
+        let Some(tid) = self.header.tid(chromosome.as_bytes()) else {
+            return Ok(false);
+        };
+
+        self.reader.fetch(tid).map_err(|e| {
+            AnnoRefineError::BamParse(format!(
+                "Failed to fetch chromosome '{}': {}",
+                chromosome, e
+            ))
+        })?;
+
+        for result in self.reader.records() {
+            let record = result.map_err(|e| {
+                AnnoRefineError::BamParse(format!("Failed to read BAM record: {}", e))
+            })?;
+
+            if !is_valid_primary_record(&record) || record.pos() < 0 {
+                continue;
+            }
+
+            let read_strand = if record.is_reverse() {
+                Strand::Reverse
+            } else {
+                Strand::Forward
+            };
+            let tx_strand = inferred_transcript_strand(
+                read_strand,
+                record.is_paired(),
+                record.is_first_in_template(),
+                library_type,
+            );
+            let start = record.pos() as u64 + 1; // 1-based
+            visitor(start, tx_strand, &record);
+        }
+
+        Ok(true)
+    }
+
     /// Get splice junctions from alignments in a region with library type filtering
+    /// without allocating a per-base coverage buffer.
     pub fn get_splice_junctions_in_region_with_library_type(
         &mut self,
         region: &GenomicInterval,
         library_type: LibraryType,
     ) -> Result<Vec<SpliceJunction>> {
-        let (junctions, _) = self.get_evidence_in_region_with_library_type(region, library_type)?;
+        if region.start == 0 || region.start > region.end {
+            return Ok(Vec::new());
+        }
+
+        let tid = self.get_target_id(&region.chromosome)?;
+        let fetch_start = region.start.saturating_sub(1);
+        let fetch_end = region.end;
+
+        self.reader
+            .fetch((tid, fetch_start, fetch_end))
+            .map_err(|e| {
+                AnnoRefineError::BamParse(format!(
+                    "Failed to fetch region {}:{}-{}: {}",
+                    region.chromosome, region.start, region.end, e
+                ))
+            })?;
+
+        let mut junction_counts: HashMap<(u64, u64, Strand), u32> = HashMap::new();
+
+        for result in self.reader.records() {
+            let record = result.map_err(|e| {
+                AnnoRefineError::BamParse(format!("Failed to read BAM record: {}", e))
+            })?;
+
+            if !is_valid_primary_record(&record) || record.pos() < 0 {
+                continue;
+            }
+
+            let read_strand = if record.is_reverse() {
+                Strand::Reverse
+            } else {
+                Strand::Forward
+            };
+            let tx_strand = inferred_transcript_strand(
+                read_strand,
+                record.is_paired(),
+                record.is_first_in_template(),
+                library_type,
+            );
+
+            if !strand_matches_gene(tx_strand, region.strand, library_type) {
+                continue;
+            }
+
+            let start = record.pos() as u64 + 1; // 1-based
+            if let Some(cigar_view) = record.cigar_cached() {
+                accumulate_junctions_from_cigar(
+                    cigar_view.iter(),
+                    start,
+                    tx_strand,
+                    &mut junction_counts,
+                );
+            } else {
+                let cigar_owned = record.cigar();
+                accumulate_junctions_from_cigar(
+                    cigar_owned.iter(),
+                    start,
+                    tx_strand,
+                    &mut junction_counts,
+                );
+            }
+        }
+
+        let mut junctions: Vec<SpliceJunction> = junction_counts
+            .into_iter()
+            .map(
+                |((donor_pos, acceptor_pos, strand), count)| SpliceJunction {
+                    chromosome: region.chromosome.clone(),
+                    donor_pos,
+                    acceptor_pos,
+                    strand,
+                    support_count: count,
+                },
+            )
+            .collect();
+        junctions.sort_by_key(|j| (j.donor_pos, j.acceptor_pos, j.strand));
+
+        debug!(
+            "Found {} unique splice junctions in region {}:{}-{}",
+            junctions.len(),
+            region.chromosome,
+            region.start,
+            region.end
+        );
+
         Ok(junctions)
     }
 
@@ -330,6 +469,41 @@ impl BamReader {
                 chromosome
             ))
         })
+    }
+}
+
+fn accumulate_junctions_from_cigar<'a>(
+    ops: impl Iterator<Item = &'a bam::record::Cigar>,
+    alignment_start: u64,
+    tx_strand: Strand,
+    junction_counts: &mut HashMap<(u64, u64, Strand), u32>,
+) {
+    let mut current_pos = alignment_start;
+
+    for operation in ops {
+        match operation {
+            bam::record::Cigar::Match(len)
+            | bam::record::Cigar::Equal(len)
+            | bam::record::Cigar::Diff(len)
+            | bam::record::Cigar::Del(len) => {
+                current_pos += *len as u64;
+            }
+            bam::record::Cigar::RefSkip(len) => {
+                let len = *len as u64;
+                if len > 0 && current_pos > 1 {
+                    let donor_pos = current_pos - 1;
+                    let acceptor_pos = current_pos + len;
+                    *junction_counts
+                        .entry((donor_pos, acceptor_pos, tx_strand))
+                        .or_insert(0) += 1;
+                }
+                current_pos += len;
+            }
+            bam::record::Cigar::Ins(_)
+            | bam::record::Cigar::SoftClip(_)
+            | bam::record::Cigar::HardClip(_)
+            | bam::record::Cigar::Pad(_) => {}
+        }
     }
 }
 
