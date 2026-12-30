@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use annorefine::{
     bam::{get_alignment_stats_with_gene_models, get_basic_alignment_stats, AlignmentStats},
-    fasta::{get_sequence_stats, parse_fasta_file},
+    fasta::FastaContigIndex,
     gff3::parse_gff3_file,
     logging::init_logger,
     output::{validate_gene_models, Gff3Writer},
@@ -147,11 +147,10 @@ impl UtrsCommand {
 
         info!("Starting annotation refinement pipeline");
 
-        // 1. Load genome sequences
-        info!("Step 1: Loading genome sequences");
-        let genome = parse_fasta_file(&self.fasta_file)?;
-        let genome_stats = get_sequence_stats(&genome);
-        info!("Loaded genome: {}", genome_stats);
+        // 1. Index genome FASTA for on-demand per-contig loading
+        info!("Step 1: Indexing genome sequences");
+        let fasta_index = FastaContigIndex::from_path(&self.fasta_file)?;
+        info!("Loaded genome: {}", fasta_index.stats);
 
         // 2. Parse gene models
         info!("Step 2: Parsing gene models");
@@ -208,7 +207,11 @@ impl UtrsCommand {
         info!("Step 4: Refining gene models");
         let engine = RefinementEngine::new(config);
         let mut gene_models_mut = gene_models; // Make mutable for refinement
-        let summary = engine.refine_gene_models(&mut gene_models_mut, &self.bam_file, &genome)?;
+        let summary = engine.refine_gene_models_from_fasta(
+            &mut gene_models_mut,
+            &self.bam_file,
+            &fasta_index,
+        )?;
 
         info!("Refinement complete: {}", summary);
 

@@ -397,9 +397,9 @@ pub fn refine_annotations<'py>(
 
     let (summary, gene_models) = py.allow_threads(
         || -> PyResult<(crate::refinement::RefinementSummary, Vec<crate::types::GeneModel>)> {
-            let genome = crate::fasta::parse_fasta_file(&fasta_path).map_err(|e| {
+            let fasta_index = crate::fasta::FastaContigIndex::from_path(&fasta_path).map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
-                    "Failed to load genome: {:?}",
+                    "Failed to index genome: {:?}",
                     e
                 ))
             })?;
@@ -448,18 +448,18 @@ pub fn refine_annotations<'py>(
                         ))
                     })?;
                 pool.install(|| {
-                    engine.refine_gene_models_with_strand_bias(
+                    engine.refine_gene_models_with_strand_bias_from_fasta(
                         &mut gene_models,
                         std::path::Path::new(&bam_path),
-                        &genome,
+                        &fasta_index,
                         strand_bias,
                     )
                 })
             } else {
-                engine.refine_gene_models_with_strand_bias(
+                engine.refine_gene_models_with_strand_bias_from_fasta(
                     &mut gene_models,
                     std::path::Path::new(&bam_path),
-                    &genome,
+                    &fasta_index,
                     strand_bias,
                 )
             }
@@ -1270,8 +1270,9 @@ fn process_bam_for_hints(
                 anyhow::anyhow!("Failed to fetch region {}:{}-{}: {}", chr, start, end, e)
             })?;
 
-        for result in reader.records() {
-            let record = result.map_err(|e| anyhow::anyhow!("Failed to read BAM record: {}", e))?;
+        let mut record = rust_htslib::bam::Record::new();
+        while let Some(result) = reader.read(&mut record) {
+            result.map_err(|e| anyhow::anyhow!("Failed to read BAM record: {}", e))?;
             if !crate::bam::is_valid_primary_record(&record) {
                 continue;
             }
@@ -1299,8 +1300,9 @@ fn process_bam_for_hints(
             .fetch(tid)
             .map_err(|e| anyhow::anyhow!("Failed to fetch contig {}: {}", contig, e))?;
 
-        for result in reader.records() {
-            let record = result.map_err(|e| anyhow::anyhow!("Failed to read BAM record: {}", e))?;
+        let mut record = rust_htslib::bam::Record::new();
+        while let Some(result) = reader.read(&mut record) {
+            result.map_err(|e| anyhow::anyhow!("Failed to read BAM record: {}", e))?;
             if !crate::bam::is_valid_primary_record(&record) {
                 continue;
             }
@@ -1345,8 +1347,9 @@ fn process_bam_for_hints(
                         let mut converter = Bam2HintsConverter::new(rust_config.clone());
                         let mut proc_c = 0u64;
                         let mut hint_c = 0u64;
-                        for result in reader.records() {
-                            let record = result
+                        let mut record = rust_htslib::bam::Record::new();
+                        while let Some(result) = reader.read(&mut record) {
+                            result
                                 .map_err(|e| anyhow::anyhow!("Failed to read BAM record: {}", e))?;
                             if !crate::bam::is_valid_primary_record(&record) {
                                 continue;
@@ -1440,8 +1443,9 @@ fn stream_whole_bam_single_threaded(
 
     let mut processed_count = 0u64;
     let mut hints_count = 0u64;
-    for result in reader.records() {
-        let record = result.map_err(|e| anyhow::anyhow!("Failed to read BAM record: {}", e))?;
+    let mut record = rust_htslib::bam::Record::new();
+    while let Some(result) = reader.read(&mut record) {
+        result.map_err(|e| anyhow::anyhow!("Failed to read BAM record: {}", e))?;
         if !crate::bam::is_valid_primary_record(&record) {
             continue;
         }

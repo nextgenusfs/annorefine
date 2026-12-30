@@ -67,12 +67,7 @@ impl Bam2HintsConverter {
         }
 
         let start = record.pos() as u64 + 1;
-        let blocks = if let Some(cigar_view) = record.cigar_cached() {
-            extract_blocks_from_cigar(cigar_view.iter(), start)
-        } else {
-            let cigar_owned = record.cigar();
-            extract_blocks_from_cigar(cigar_owned.iter(), start)
-        };
+        let blocks = extract_blocks_from_raw_cigar(record.raw_cigar(), start);
 
         if blocks.is_empty() {
             return Ok(false);
@@ -810,29 +805,26 @@ fn push_or_extend_block(
     });
 }
 
-fn extract_blocks_from_cigar<'a>(
-    cigar_iter: impl Iterator<Item = &'a bam::record::Cigar>,
-    alignment_start: u64,
-) -> Vec<AlignmentBlock> {
+fn extract_blocks_from_raw_cigar(raw_cigar: &[u32], alignment_start: u64) -> Vec<AlignmentBlock> {
     let mut blocks: Vec<AlignmentBlock> = Vec::new();
     let mut query_offset = 1u64;
     let mut target_offset = alignment_start;
 
-    for op in cigar_iter {
-        match *op {
-            bam::record::Cigar::Match(len)
-            | bam::record::Cigar::Equal(len)
-            | bam::record::Cigar::Diff(len)
-                if len > 0 =>
-            {
+    for &c in raw_cigar {
+        let len = c >> 4;
+        match c & 0b1111 {
+            0 | 7 | 8 if len > 0 => {
+                // M, =, X
                 push_or_extend_block(&mut blocks, len, query_offset, target_offset);
                 query_offset += len as u64;
                 target_offset += len as u64;
             }
-            bam::record::Cigar::Del(len) | bam::record::Cigar::RefSkip(len) => {
+            2 | 3 => {
+                // D, N
                 target_offset += len as u64;
             }
-            bam::record::Cigar::Ins(len) => {
+            1 => {
+                // I
                 query_offset += len as u64;
             }
             _ => {}

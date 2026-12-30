@@ -39,8 +39,8 @@ impl Gff3Writer {
     pub fn write_gene_models(&mut self, gene_models: &[GeneModel]) -> Result<()> {
         info!("Writing {} gene models to GFF3", gene_models.len());
 
-        // Sort gene models by chromosome and then by start position for proper GFF3 format
-        let mut sorted_genes = gene_models.to_vec();
+        // Sort borrowed references by chromosome and start position without cloning all models
+        let mut sorted_genes: Vec<&GeneModel> = gene_models.iter().collect();
         sorted_genes.sort_by(|a, b| {
             // First sort by chromosome name (with smart numerical sorting)
             match compare_chromosome_names(&a.chromosome, &b.chromosome) {
@@ -57,7 +57,7 @@ impl Gff3Writer {
             sorted_genes.len()
         );
 
-        for gene_model in &sorted_genes {
+        for gene_model in sorted_genes {
             self.write_gene_model(gene_model)?;
         }
 

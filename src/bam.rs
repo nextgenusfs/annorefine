@@ -206,8 +206,9 @@ impl BamReader {
         let mut coverage = vec![0u32; region_length];
         let mut junction_counts: HashMap<(u64, u64, Strand), u32> = HashMap::new();
 
-        for result in self.reader.records() {
-            let record = result.map_err(|e| {
+        let mut record = bam::Record::new();
+        while let Some(result) = self.reader.read(&mut record) {
+            result.map_err(|e| {
                 AnnoRefineError::BamParse(format!("Failed to read BAM record: {}", e))
             })?;
 
@@ -230,28 +231,15 @@ impl BamReader {
             }
 
             let start = record.pos() as u64 + 1; // 1-based
-            if let Some(cigar_view) = record.cigar_cached() {
-                accumulate_evidence_from_cigar(
-                    cigar_view.iter(),
-                    start,
-                    region.start,
-                    region.end,
-                    tx_strand,
-                    &mut coverage,
-                    &mut junction_counts,
-                );
-            } else {
-                let cigar_owned = record.cigar();
-                accumulate_evidence_from_cigar(
-                    cigar_owned.iter(),
-                    start,
-                    region.start,
-                    region.end,
-                    tx_strand,
-                    &mut coverage,
-                    &mut junction_counts,
-                );
-            }
+            accumulate_evidence_from_raw_cigar(
+                record.raw_cigar(),
+                start,
+                region.start,
+                region.end,
+                tx_strand,
+                &mut coverage,
+                &mut junction_counts,
+            );
         }
 
         let mut junctions: Vec<SpliceJunction> = junction_counts
@@ -368,8 +356,9 @@ impl BamReader {
 
         let mut junction_counts: HashMap<(u64, u64, Strand), u32> = HashMap::new();
 
-        for result in self.reader.records() {
-            let record = result.map_err(|e| {
+        let mut record = bam::Record::new();
+        while let Some(result) = self.reader.read(&mut record) {
+            result.map_err(|e| {
                 AnnoRefineError::BamParse(format!("Failed to read BAM record: {}", e))
             })?;
 
@@ -394,22 +383,12 @@ impl BamReader {
             }
 
             let start = record.pos() as u64 + 1; // 1-based
-            if let Some(cigar_view) = record.cigar_cached() {
-                accumulate_junctions_from_cigar(
-                    cigar_view.iter(),
-                    start,
-                    tx_strand,
-                    &mut junction_counts,
-                );
-            } else {
-                let cigar_owned = record.cigar();
-                accumulate_junctions_from_cigar(
-                    cigar_owned.iter(),
-                    start,
-                    tx_strand,
-                    &mut junction_counts,
-                );
-            }
+            accumulate_junctions_from_raw_cigar(
+                record.raw_cigar(),
+                start,
+                tx_strand,
+                &mut junction_counts,
+            );
         }
 
         let mut junctions: Vec<SpliceJunction> = junction_counts
@@ -473,24 +452,39 @@ impl BamReader {
     }
 }
 
-fn accumulate_junctions_from_cigar<'a>(
-    ops: impl Iterator<Item = &'a bam::record::Cigar>,
+/// Compute the 1-based inclusive reference end position from packed BAM CIGAR words.
+#[inline]
+pub(crate) fn raw_cigar_end_1based(raw_cigar: &[u32], alignment_start: u64) -> u64 {
+    let mut ref_len = 0u64;
+    for &c in raw_cigar {
+        if matches!(c & 0b1111, 0 | 2 | 3 | 7 | 8) {
+            ref_len += (c >> 4) as u64;
+        }
+    }
+    if ref_len == 0 {
+        alignment_start
+    } else {
+        alignment_start.saturating_add(ref_len - 1)
+    }
+}
+
+fn accumulate_junctions_from_raw_cigar(
+    raw_cigar: &[u32],
     alignment_start: u64,
     tx_strand: Strand,
     junction_counts: &mut HashMap<(u64, u64, Strand), u32>,
 ) {
     let mut current_pos = alignment_start;
 
-    for operation in ops {
-        match operation {
-            bam::record::Cigar::Match(len)
-            | bam::record::Cigar::Equal(len)
-            | bam::record::Cigar::Diff(len)
-            | bam::record::Cigar::Del(len) => {
-                current_pos += *len as u64;
+    for &c in raw_cigar {
+        let len = (c >> 4) as u64;
+        match c & 0b1111 {
+            0 | 2 | 7 | 8 => {
+                // M, D, =, X
+                current_pos += len;
             }
-            bam::record::Cigar::RefSkip(len) => {
-                let len = *len as u64;
+            3 => {
+                // N (RefSkip)
                 if len > 0 && current_pos > 1 {
                     let donor_pos = current_pos - 1;
                     let acceptor_pos = current_pos + len;
@@ -500,16 +494,17 @@ fn accumulate_junctions_from_cigar<'a>(
                 }
                 current_pos += len;
             }
-            bam::record::Cigar::Ins(_)
-            | bam::record::Cigar::SoftClip(_)
-            | bam::record::Cigar::HardClip(_)
-            | bam::record::Cigar::Pad(_) => {}
+            _ => {}
         }
     }
 }
 
 #[inline]
-fn strand_matches_gene(tx_strand: Strand, gene_strand: Strand, library_type: LibraryType) -> bool {
+pub(crate) fn strand_matches_gene(
+    tx_strand: Strand,
+    gene_strand: Strand,
+    library_type: LibraryType,
+) -> bool {
     if library_type == LibraryType::Auto
         || gene_strand == Strand::Unknown
         || tx_strand == Strand::Unknown
@@ -520,8 +515,8 @@ fn strand_matches_gene(tx_strand: Strand, gene_strand: Strand, library_type: Lib
     }
 }
 
-fn accumulate_evidence_from_cigar<'a>(
-    ops: impl Iterator<Item = &'a bam::record::Cigar>,
+pub(crate) fn accumulate_evidence_from_raw_cigar(
+    raw_cigar: &[u32],
     alignment_start: u64,
     region_start: u64,
     region_end: u64,
@@ -531,12 +526,11 @@ fn accumulate_evidence_from_cigar<'a>(
 ) {
     let mut current_pos = alignment_start;
 
-    for operation in ops {
-        match operation {
-            bam::record::Cigar::Match(len)
-            | bam::record::Cigar::Equal(len)
-            | bam::record::Cigar::Diff(len) => {
-                let len = *len as u64;
+    for &c in raw_cigar {
+        let len = (c >> 4) as u64;
+        match c & 0b1111 {
+            0 | 7 | 8 => {
+                // M, =, X
                 if len > 0 {
                     let block_start = current_pos;
                     let block_end = current_pos + len - 1;
@@ -553,8 +547,8 @@ fn accumulate_evidence_from_cigar<'a>(
                     current_pos += len;
                 }
             }
-            bam::record::Cigar::RefSkip(len) => {
-                let len = *len as u64;
+            3 => {
+                // N (RefSkip)
                 if len > 0 && current_pos > 1 {
                     let donor_pos = current_pos - 1;
                     let acceptor_pos = current_pos + len;
@@ -564,13 +558,11 @@ fn accumulate_evidence_from_cigar<'a>(
                 }
                 current_pos += len;
             }
-            bam::record::Cigar::Del(len) => {
-                current_pos += *len as u64;
+            2 => {
+                // D (Del)
+                current_pos += len;
             }
-            bam::record::Cigar::Ins(_)
-            | bam::record::Cigar::SoftClip(_)
-            | bam::record::Cigar::HardClip(_)
-            | bam::record::Cigar::Pad(_) => {}
+            _ => {}
         }
     }
 }
@@ -699,12 +691,13 @@ pub fn get_basic_alignment_stats<P: AsRef<Path>>(bam_path: P) -> Result<Alignmen
     const MAX_SAMPLE_READS: u32 = 10000;
     let mut sampled = 0;
 
-    for result in reader.records() {
+    let mut record = bam::Record::new();
+    while let Some(result) = reader.read(&mut record) {
         if sampled >= MAX_SAMPLE_READS {
             break;
         }
 
-        let record = result.map_err(|e| AnnoRefineError::BamParse(e.to_string()))?;
+        result.map_err(|e| AnnoRefineError::BamParse(e.to_string()))?;
 
         if !is_valid_primary_record(&record) {
             continue;

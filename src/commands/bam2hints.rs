@@ -320,8 +320,9 @@ impl Bam2HintsCommand {
         let mut processed_count = 0u64;
         let mut hints_count = 0u64;
 
-        for result in reader.records() {
-            let record = result.with_context(|| "Failed to read BAM record")?;
+        let mut record = rust_htslib::bam::Record::new();
+        while let Some(result) = reader.read(&mut record) {
+            result.with_context(|| "Failed to read BAM record")?;
             if !is_valid_primary_record(&record) {
                 continue;
             }
@@ -364,8 +365,9 @@ impl Bam2HintsCommand {
         let mut processed_count = 0u64;
         let mut hints_count = 0u64;
 
-        for result in reader.records() {
-            let record = result.with_context(|| "Failed to read BAM record")?;
+        let mut record = rust_htslib::bam::Record::new();
+        while let Some(result) = reader.read(&mut record) {
+            result.with_context(|| "Failed to read BAM record")?;
             if !is_valid_primary_record(&record) {
                 continue;
             }

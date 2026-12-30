@@ -1,6 +1,10 @@
 //! Gene model refinement using RNA-seq evidence
 
-use crate::bam::{library_type_from_strand_bias, BamReader};
+use crate::bam::{
+    accumulate_evidence_from_raw_cigar, library_type_from_strand_bias, raw_cigar_end_1based,
+    strand_matches_gene, BamReader,
+};
+use crate::fasta::FastaContigIndex;
 use crate::logging::{log_gene_model_changes, log_splice_junction_refinement, log_utr_extension};
 use crate::translation::{validate_cds, GeneticCode};
 use crate::types::{
@@ -11,9 +15,18 @@ use crate::types::{
 use log::{debug, info, warn};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::path::Path;
 
 const MIN_CHANGE_LENGTH: u64 = 5;
 const MAX_LOW_COVERAGE_GAP: usize = 2;
+const STREAMING_MIN_GENES_PER_CHROM: usize = 16;
+
+struct ActiveGeneEvidence {
+    gene_index: usize,
+    extended: GenomicInterval,
+    coverage: Vec<u32>,
+    junction_counts: HashMap<(u64, u64, Strand), u32>,
+}
 
 /// Main refinement engine
 pub struct RefinementEngine {
@@ -56,7 +69,7 @@ impl RefinementEngine {
     pub fn refine_gene_models(
         &self,
         gene_models: &mut Vec<GeneModel>,
-        bam_file_path: &std::path::Path,
+        bam_file_path: &Path,
         genome: &Genome,
     ) -> Result<RefinementSummary> {
         self.refine_gene_models_with_strand_bias(
@@ -67,11 +80,26 @@ impl RefinementEngine {
         )
     }
 
+    /// Refine gene models using on-demand per-contig FASTA loading.
+    pub fn refine_gene_models_from_fasta(
+        &self,
+        gene_models: &mut Vec<GeneModel>,
+        bam_file_path: &Path,
+        fasta_index: &FastaContigIndex,
+    ) -> Result<RefinementSummary> {
+        self.refine_gene_models_with_strand_bias_from_fasta(
+            gene_models,
+            bam_file_path,
+            fasta_index,
+            StrandBias::Unstranded,
+        )
+    }
+
     /// Refine a collection of gene models using RNA-seq evidence with strand bias information
     pub fn refine_gene_models_with_strand_bias(
         &self,
         gene_models: &mut Vec<GeneModel>,
-        bam_file_path: &std::path::Path,
+        bam_file_path: &Path,
         genome: &Genome,
         strand_bias: StrandBias,
     ) -> Result<RefinementSummary> {
@@ -147,13 +175,102 @@ impl RefinementEngine {
         Ok(final_summary)
     }
 
+    /// Refine gene models with strand bias information while loading only one contig
+    /// sequence from disk per active worker thread.
+    pub fn refine_gene_models_with_strand_bias_from_fasta(
+        &self,
+        gene_models: &mut Vec<GeneModel>,
+        bam_file_path: &Path,
+        fasta_index: &FastaContigIndex,
+        strand_bias: StrandBias,
+    ) -> Result<RefinementSummary> {
+        info!(
+            "Starting gene model refinement for {} genes",
+            gene_models.len()
+        );
+
+        let effective_lib = self.effective_library_type(strand_bias);
+
+        let mut genes_by_chromosome: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, gene_model) in gene_models.iter().enumerate() {
+            genes_by_chromosome
+                .entry(gene_model.chromosome.clone())
+                .or_default()
+                .push(index);
+        }
+
+        info!(
+            "Processing {} chromosomes in parallel (library type: {})",
+            genes_by_chromosome.len(),
+            effective_lib
+        );
+
+        let chromosome_results: Result<Vec<_>> = genes_by_chromosome
+            .par_iter()
+            .map(|(chromosome, gene_indices)| {
+                let single_genome = fasta_index
+                    .load_single_contig_genome(chromosome)
+                    .unwrap_or_else(|_| Genome::new());
+                self.refine_genes_on_chromosome_with_strand_bias(
+                    gene_models,
+                    gene_indices,
+                    chromosome,
+                    bam_file_path,
+                    &single_genome,
+                    effective_lib,
+                )
+            })
+            .collect();
+
+        let chromosome_results = chromosome_results?;
+        let mut final_summary = RefinementSummary::new();
+
+        for (refined_genes, chrom_summary) in chromosome_results {
+            for (original_index, refined_gene) in refined_genes {
+                gene_models[original_index] = refined_gene;
+            }
+            final_summary.merge(chrom_summary);
+        }
+
+        if self.config.enable_novel_gene_detection {
+            info!("Detecting novel genes from RNA-seq evidence");
+            let novel_genes = crate::novel_genes::detect_novel_genes_from_fasta(
+                &self.config,
+                &self.contig_map,
+                gene_models,
+                bam_file_path,
+                fasta_index,
+                effective_lib,
+            )?;
+
+            if !novel_genes.is_empty() {
+                info!("Detected {} novel gene candidates", novel_genes.len());
+                for novel_gene in novel_genes {
+                    gene_models.push(novel_gene);
+                    final_summary.novel_genes_detected += 1;
+                }
+            } else {
+                info!("No novel genes detected");
+            }
+        }
+
+        info!(
+            "Refinement complete: {} genes processed, {} failed, {} novel genes detected",
+            final_summary.genes_processed,
+            final_summary.genes_failed,
+            final_summary.novel_genes_detected
+        );
+
+        Ok(final_summary)
+    }
+
     /// Refine genes on a single chromosome using the resolved library type
     fn refine_genes_on_chromosome_with_strand_bias(
         &self,
         gene_models: &[GeneModel],
         gene_indices: &[usize],
         chromosome: &str,
-        bam_file_path: &std::path::Path,
+        bam_file_path: &Path,
         genome: &Genome,
         effective_library_type: LibraryType,
     ) -> Result<(Vec<(usize, GeneModel)>, RefinementSummary)> {
@@ -165,6 +282,22 @@ impl RefinementEngine {
         );
 
         let mut bam_reader = BamReader::new(bam_file_path)?;
+        let bam_chrom = self.bam_contig(chromosome);
+
+        if gene_indices.len() >= STREAMING_MIN_GENES_PER_CHROM
+            && bam_reader.has_chromosome(bam_chrom)
+        {
+            return self.refine_genes_on_chromosome_streaming(
+                gene_models,
+                gene_indices,
+                chromosome,
+                bam_chrom,
+                &mut bam_reader,
+                genome,
+                effective_library_type,
+            );
+        }
+
         let mut summary = RefinementSummary::new();
         let mut refined_genes = Vec::with_capacity(gene_indices.len());
 
@@ -197,6 +330,185 @@ impl RefinementEngine {
         Ok((refined_genes, summary))
     }
 
+    /// Stream a chromosome's BAM alignments once, maintaining per-gene coverage/junction
+    /// buffers only for genes whose extended intervals overlap the active sweep position.
+    #[allow(clippy::too_many_arguments)]
+    fn refine_genes_on_chromosome_streaming(
+        &self,
+        gene_models: &[GeneModel],
+        gene_indices: &[usize],
+        chromosome: &str,
+        bam_chrom: &str,
+        bam_reader: &mut BamReader,
+        genome: &Genome,
+        effective_library_type: LibraryType,
+    ) -> Result<(Vec<(usize, GeneModel)>, RefinementSummary)> {
+        let chrom_len = genome
+            .get_sequence(chromosome)
+            .map(|s| s.sequence.len() as u64)
+            .or_else(|| bam_reader.get_chromosome_length(bam_chrom).ok())
+            .unwrap_or(u64::MAX);
+
+        let mut sorted_genes: Vec<(usize, GenomicInterval)> = gene_indices
+            .iter()
+            .map(|&gene_index| {
+                let gene_interval = gene_models[gene_index].interval();
+                let extended = self.extend_interval_for_analysis(&gene_interval, chrom_len);
+                (gene_index, extended)
+            })
+            .collect();
+        sorted_genes.sort_by_key(|&(gene_index, ref ext)| (ext.start, ext.end, gene_index));
+
+        let mut summary = RefinementSummary::new();
+        let mut refined_genes = Vec::with_capacity(gene_indices.len());
+        let mut active: Vec<ActiveGeneEvidence> = Vec::new();
+        let mut next_idx = 0usize;
+
+        let finalize_gene =
+            |gene_index: usize,
+             extended: GenomicInterval,
+             coverage: Vec<u32>,
+             junction_counts: HashMap<(u64, u64, Strand), u32>,
+             summary: &mut RefinementSummary,
+             refined_genes: &mut Vec<(usize, GeneModel)>| {
+                let mut junctions: Vec<SpliceJunction> = junction_counts
+                    .into_iter()
+                    .map(
+                        |((donor_pos, acceptor_pos, strand), count)| SpliceJunction {
+                            chromosome: bam_chrom.to_string(),
+                            donor_pos,
+                            acceptor_pos,
+                            strand,
+                            support_count: count,
+                        },
+                    )
+                    .collect();
+                junctions.sort_by_key(|j| (j.donor_pos, j.acceptor_pos, j.strand));
+
+                let mut gene_model = gene_models[gene_index].clone();
+                match self.refine_single_gene_with_evidence(
+                    &mut gene_model,
+                    &junctions,
+                    &coverage,
+                    &extended,
+                    genome,
+                ) {
+                    Ok(gene_summary) => {
+                        summary.merge(gene_summary);
+                        summary.genes_processed += 1;
+                        refined_genes.push((gene_index, gene_model));
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Failed to refine gene {} on chromosome {}: {}",
+                            gene_model.id, chromosome, e
+                        );
+                        summary.genes_failed += 1;
+                        refined_genes.push((gene_index, gene_models[gene_index].clone()));
+                    }
+                }
+            };
+
+        bam_reader.visit_chromosome_records(
+            bam_chrom,
+            effective_library_type,
+            |read_start, tx_strand, record| {
+                let mut i = 0;
+                while i < active.len() {
+                    if active[i].extended.end < read_start {
+                        let done = active.swap_remove(i);
+                        finalize_gene(
+                            done.gene_index,
+                            done.extended,
+                            done.coverage,
+                            done.junction_counts,
+                            &mut summary,
+                            &mut refined_genes,
+                        );
+                    } else {
+                        i += 1;
+                    }
+                }
+
+                let raw_cigar = record.raw_cigar();
+                let read_end = raw_cigar_end_1based(raw_cigar, read_start);
+
+                while next_idx < sorted_genes.len() && sorted_genes[next_idx].1.start <= read_end {
+                    let (gene_index, extended) = sorted_genes[next_idx].clone();
+                    next_idx += 1;
+                    let region_len = if extended.start == 0 || extended.start > extended.end {
+                        0
+                    } else {
+                        (extended.end - extended.start + 1) as usize
+                    };
+                    if extended.end < read_start || region_len == 0 {
+                        finalize_gene(
+                            gene_index,
+                            extended,
+                            vec![0u32; region_len],
+                            HashMap::new(),
+                            &mut summary,
+                            &mut refined_genes,
+                        );
+                    } else {
+                        active.push(ActiveGeneEvidence {
+                            gene_index,
+                            extended,
+                            coverage: vec![0u32; region_len],
+                            junction_counts: HashMap::new(),
+                        });
+                    }
+                }
+
+                for g in &mut active {
+                    if g.extended.start <= read_end
+                        && strand_matches_gene(tx_strand, g.extended.strand, effective_library_type)
+                    {
+                        accumulate_evidence_from_raw_cigar(
+                            raw_cigar,
+                            read_start,
+                            g.extended.start,
+                            g.extended.end,
+                            tx_strand,
+                            &mut g.coverage,
+                            &mut g.junction_counts,
+                        );
+                    }
+                }
+            },
+        )?;
+
+        for done in active {
+            finalize_gene(
+                done.gene_index,
+                done.extended,
+                done.coverage,
+                done.junction_counts,
+                &mut summary,
+                &mut refined_genes,
+            );
+        }
+
+        for (gene_index, extended) in sorted_genes.into_iter().skip(next_idx) {
+            let region_len = if extended.start == 0 || extended.start > extended.end {
+                0
+            } else {
+                (extended.end - extended.start + 1) as usize
+            };
+            finalize_gene(
+                gene_index,
+                extended,
+                vec![0u32; region_len],
+                HashMap::new(),
+                &mut summary,
+                &mut refined_genes,
+            );
+        }
+
+        debug!("Completed streaming chromosome {} processing", chromosome);
+        Ok((refined_genes, summary))
+    }
+
     /// Refine a single gene model using a single-pass BAM evidence query
     fn refine_single_gene(
         &self,
@@ -210,7 +522,6 @@ impl RefinementEngine {
             gene_model.id, effective_library_type
         );
 
-        let mut summary = RefinementSummary::new();
         let bam_chrom = self.bam_contig(&gene_model.chromosome);
 
         let chrom_len = genome
@@ -232,14 +543,33 @@ impl RefinementEngine {
         let (splice_junctions, coverage) = bam_reader
             .get_evidence_in_region_with_library_type(&bam_interval, effective_library_type)?;
 
+        self.refine_single_gene_with_evidence(
+            gene_model,
+            &splice_junctions,
+            &coverage,
+            &extended_interval,
+            genome,
+        )
+    }
+
+    /// Refine a single gene model from pre-collected splice junctions and exonic coverage.
+    fn refine_single_gene_with_evidence(
+        &self,
+        gene_model: &mut GeneModel,
+        splice_junctions: &[SpliceJunction],
+        coverage: &[u32],
+        extended_interval: &GenomicInterval,
+        genome: &Genome,
+    ) -> Result<RefinementSummary> {
+        let mut summary = RefinementSummary::new();
         let mut gene_has_structural_changes = false;
 
         for transcript in &mut gene_model.transcripts {
             let transcript_summary = self.refine_transcript(
                 transcript,
-                &splice_junctions,
-                &coverage,
-                &extended_interval,
+                splice_junctions,
+                coverage,
+                extended_interval,
                 genome,
                 &gene_model.chromosome,
                 gene_model.strand,

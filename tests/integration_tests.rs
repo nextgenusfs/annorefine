@@ -2182,3 +2182,293 @@ fn test_detect_novel_genes_from_fasta_matches_in_memory_across_bundles() {
     assert!(streamed.iter().any(|g| g.start == 3501 && g.end == 3880));
     validate_gene_models(&streamed).unwrap();
 }
+
+#[test]
+fn test_refine_streaming_and_from_fasta_matches_per_gene_in_memory() {
+    use annorefine::fasta::FastaContigIndex;
+
+    let dir = tempdir().unwrap();
+    let bam_path = dir.path().join("refine_stream.bam");
+    let fasta_path = dir.path().join("refine_stream.fa");
+
+    let chrom_len = 30_000usize;
+    let mut seq = vec![b'C'; chrom_len];
+    let mut genes = Vec::new();
+    let mut records = Vec::new();
+
+    // Helper to push a simple single-exon '+' gene with 240 bp CDS
+    let add_single_gene = |id: &str,
+                           g_start: usize,
+                           g_end: usize,
+                           cds_start: usize,
+                           seq: &mut [u8],
+                           genes: &mut Vec<GeneModel>| {
+        write_slice_1based(seq, cds_start, &build_orf(240));
+        genes.push(GeneModel {
+            id: id.to_string(),
+            name: None,
+            chromosome: "chr1".to_string(),
+            start: g_start as u64,
+            end: g_end as u64,
+            strand: Strand::Forward,
+            transcripts: vec![Transcript {
+                id: format!("{id}-T1"),
+                name: None,
+                start: g_start as u64,
+                end: g_end as u64,
+                exons: vec![Exon {
+                    id: None,
+                    start: g_start as u64,
+                    end: g_end as u64,
+                }],
+                cds_regions: vec![CdsRegion {
+                    id: None,
+                    start: cds_start as u64,
+                    end: (cds_start + 239) as u64,
+                    phase: Some(0),
+                }],
+                five_prime_utr: None,
+                three_prime_utr: None,
+                original_attributes: HashMap::new(),
+            }],
+            original_attributes: HashMap::new(),
+            has_structural_changes: false,
+            original_cds_lengths: HashMap::from([(format!("{id}-T1"), 240)]),
+        });
+    };
+
+    // 1. Gene 0: multi-exon '+' gene (1001..=1460) with 5' UTR extension (1001 -> 921) and 3' UTR trimming (1460 -> 1410)
+    let g0_orf = build_orf(240);
+    write_slice_1based(&mut seq, 1021, &g0_orf[..120]);
+    write_slice_1based(&mut seq, 1141, b"GT");
+    write_slice_1based(&mut seq, 1199, b"AG");
+    write_slice_1based(&mut seq, 1201, &g0_orf[120..240]);
+    genes.push(GeneModel {
+        id: "g0".to_string(),
+        name: None,
+        chromosome: "chr1".to_string(),
+        start: 1001,
+        end: 1460,
+        strand: Strand::Forward,
+        transcripts: vec![Transcript {
+            id: "g0-T1".to_string(),
+            name: None,
+            start: 1001,
+            end: 1460,
+            exons: vec![
+                Exon {
+                    id: None,
+                    start: 1001,
+                    end: 1140,
+                },
+                Exon {
+                    id: None,
+                    start: 1201,
+                    end: 1460,
+                },
+            ],
+            cds_regions: vec![
+                CdsRegion {
+                    id: None,
+                    start: 1021,
+                    end: 1140,
+                    phase: Some(0),
+                },
+                CdsRegion {
+                    id: None,
+                    start: 1201,
+                    end: 1320,
+                    phase: Some(0),
+                },
+            ],
+            five_prime_utr: None,
+            three_prime_utr: None,
+            original_attributes: HashMap::new(),
+        }],
+        original_attributes: HashMap::new(),
+        has_structural_changes: false,
+        original_cds_lengths: HashMap::from([("g0-T1".to_string(), 240)]),
+    });
+    for i in 0..8 {
+        records.push(make_record(
+            format!("g0_{i}").as_bytes(),
+            0,
+            920, // 1-based 921..=1140, intron 1141..=1200, 1201..=1410
+            CigarString(vec![
+                Cigar::Match(220),
+                Cigar::RefSkip(60),
+                Cigar::Match(210),
+            ]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+    }
+
+    // 2. Genes 1 & 2: adjacent/overlapping extended windows (3001..=3340 and 3501..=3840)
+    add_single_gene("g1", 3001, 3340, 3051, &mut seq, &mut genes);
+    add_single_gene("g2", 3501, 3840, 3551, &mut seq, &mut genes);
+    // Add a long-intron read spanning across gene 1 into gene 2 (triggers early activation of g2)
+    for i in 0..6 {
+        records.push(make_record(
+            format!("g1_{i}").as_bytes(),
+            0,
+            2960, // 1-based 2961..=3340 (5' extends g1 to 2961)
+            CigarString(vec![Cigar::Match(380)]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+        records.push(make_record(
+            format!("g2_{i}").as_bytes(),
+            0,
+            3500, // 1-based 3501..=3900 (3' extends g2 to 3900)
+            CigarString(vec![Cigar::Match(400)]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+    }
+    // Single long-intron read starting at 2800 and ending at 6600 (activates a downstream gene early)
+    records.push(make_record(
+        b"long_span",
+        0,
+        2799,
+        CigarString(vec![
+            Cigar::Match(100),
+            Cigar::RefSkip(3600),
+            Cigar::Match(100),
+        ]),
+        0x1 | 0x10 | 0x40,
+        60,
+        None,
+    ));
+
+    // 3. Gene 3: zero-coverage gene (5001..=5340) — must remain untouched
+    add_single_gene("g3_zero", 5001, 5340, 5051, &mut seq, &mut genes);
+
+    // 4. Gene 4: downstream gene touched by the long-intron read's right block (6450..=6790)
+    add_single_gene("g4_downstream", 6451, 6790, 6501, &mut seq, &mut genes);
+    for i in 0..6 {
+        records.push(make_record(
+            format!("g4_{i}").as_bytes(),
+            0,
+            6450,
+            CigarString(vec![Cigar::Match(380)]),
+            0x1 | 0x10 | 0x40,
+            60,
+            None,
+        ));
+    }
+
+    // 5. Pad to 18 genes total (>= STREAMING_MIN_GENES_PER_CHROM = 16)
+    for k in 5..18 {
+        let start = 8001 + (k - 5) * 1500;
+        add_single_gene(
+            &format!("g{k}"),
+            start,
+            start + 339,
+            start + 50,
+            &mut seq,
+            &mut genes,
+        );
+        if k % 2 == 0 {
+            for i in 0..6 {
+                records.push(make_record(
+                    format!("g{k}_{i}").as_bytes(),
+                    0,
+                    (start - 40 - 1) as i64,
+                    CigarString(vec![Cigar::Match(420)]),
+                    0x1 | 0x10 | 0x40,
+                    60,
+                    None,
+                ));
+            }
+        }
+    }
+
+    let mut f = std::fs::File::create(&fasta_path).unwrap();
+    writeln!(f, ">chr1").unwrap();
+    for chunk in seq.chunks(80) {
+        f.write_all(chunk).unwrap();
+        writeln!(f).unwrap();
+    }
+    f.flush().unwrap();
+    write_indexed_bam(&bam_path, &[("chr1", chrom_len)], records);
+
+    let mut genome = Genome::new();
+    genome.add_sequence(GenomeSequence {
+        id: "chr1".to_string(),
+        description: None,
+        sequence: seq,
+    });
+    let fasta_index = FastaContigIndex::from_path(&fasta_path).unwrap();
+
+    let config = RefinementConfig {
+        min_coverage: 5,
+        min_splice_support: 3,
+        max_utr_extension: 200,
+        enable_novel_gene_detection: false,
+        library_type: LibraryType::PairedRF,
+        ..RefinementConfig::default()
+    };
+    let engine = RefinementEngine::new(config);
+
+    let mut genes_mem = genes.clone();
+    let mut genes_fasta = genes;
+    let sum_mem = engine
+        .refine_gene_models_with_strand_bias(
+            &mut genes_mem,
+            &bam_path,
+            &genome,
+            StrandBias::ReverseStranded,
+        )
+        .unwrap();
+    let sum_fasta = engine
+        .refine_gene_models_with_strand_bias_from_fasta(
+            &mut genes_fasta,
+            &bam_path,
+            &fasta_index,
+            StrandBias::ReverseStranded,
+        )
+        .unwrap();
+
+    assert_eq!(sum_mem.to_string(), sum_fasta.to_string());
+    assert_eq!(sum_fasta.genes_processed, 18);
+    assert_eq!(sum_fasta.genes_failed, 0);
+    for (a, b) in genes_mem.iter().zip(genes_fasta.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!((a.start, a.end), (b.start, b.end));
+        assert_eq!(
+            a.transcripts[0]
+                .exons
+                .iter()
+                .map(|e| (e.start, e.end))
+                .collect::<Vec<_>>(),
+            b.transcripts[0]
+                .exons
+                .iter()
+                .map(|e| (e.start, e.end))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Spot-check key streaming edge cases
+    let by_id: HashMap<&str, &GeneModel> = genes_fasta.iter().map(|g| (g.id.as_str(), g)).collect();
+    assert_eq!(
+        by_id["g0"].transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(921, 1140), (1201, 1410)]
+    );
+    assert_eq!((by_id["g1"].start, by_id["g1"].end), (2961, 3340));
+    assert_eq!((by_id["g2"].start, by_id["g2"].end), (3501, 3900));
+    assert_eq!((by_id["g3_zero"].start, by_id["g3_zero"].end), (5001, 5340));
+    assert_eq!(
+        (by_id["g4_downstream"].start, by_id["g4_downstream"].end),
+        (6451, 6830)
+    );
+    validate_gene_models(&genes_fasta).unwrap();
+}
