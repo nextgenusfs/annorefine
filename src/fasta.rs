@@ -3,9 +3,10 @@
 use crate::types::{AnnoRefineError, Genome, GenomeSequence, Result};
 use bio::io::fasta;
 use log::{debug, info};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 /// Parse a FASTA file and return a Genome structure
 pub fn parse_fasta_file<P: AsRef<Path>>(path: P) -> Result<Genome> {
@@ -123,8 +124,226 @@ pub fn get_sequence_stats(genome: &Genome) -> SequenceStats {
     }
 }
 
+/// Byte-offset index entry for a single FASTA contig.
+#[derive(Debug, Clone)]
+pub struct FastaContigEntry {
+    pub id: String,
+    pub description: Option<String>,
+    pub data_offset: u64,
+    pub raw_byte_len: u64,
+    pub seq_len: u64,
+}
+
+/// Lightweight FASTA contig index storing only byte offsets and summary statistics
+/// so individual contig sequences can be streamed from disk on demand.
+#[derive(Debug, Clone)]
+pub struct FastaContigIndex {
+    pub path: PathBuf,
+    pub sequence_order: Vec<String>,
+    pub entries: HashMap<String, FastaContigEntry>,
+    pub stats: SequenceStats,
+}
+
+impl FastaContigIndex {
+    /// Scan a FASTA file once, recording contig byte offsets and summary statistics
+    /// without keeping sequence bytes in memory.
+    pub fn from_path<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path_ref = path.as_ref();
+        info!("Indexing FASTA file: {}", path_ref.display());
+
+        let file = File::open(path_ref).map_err(|e| {
+            AnnoRefineError::FastaParse(format!(
+                "Failed to open FASTA file {}: {}",
+                path_ref.display(),
+                e
+            ))
+        })?;
+        let mut reader = BufReader::new(file);
+        let mut line_buf = Vec::new();
+
+        let mut sequence_order = Vec::new();
+        let mut entries: HashMap<String, FastaContigEntry> = HashMap::new();
+        let mut current: Option<FastaContigEntry> = None;
+        let mut offset: u64 = 0;
+
+        let mut total_length: usize = 0;
+        let mut gc_count: usize = 0;
+        let mut n_count: usize = 0;
+
+        loop {
+            line_buf.clear();
+            let bytes_read = reader.read_until(b'\n', &mut line_buf).map_err(|e| {
+                AnnoRefineError::FastaParse(format!(
+                    "Failed to read FASTA file {}: {}",
+                    path_ref.display(),
+                    e
+                ))
+            })?;
+            if bytes_read == 0 {
+                break;
+            }
+            offset += bytes_read as u64;
+
+            if line_buf.first() == Some(&b'>') {
+                if let Some(entry) = current.take() {
+                    debug!("Indexed sequence: {} (length: {})", entry.id, entry.seq_len);
+                    sequence_order.push(entry.id.clone());
+                    entries.insert(entry.id.clone(), entry);
+                }
+                let header = std::str::from_utf8(&line_buf[1..])
+                    .map_err(|e| {
+                        AnnoRefineError::FastaParse(format!(
+                            "Invalid UTF-8 in FASTA header in {}: {}",
+                            path_ref.display(),
+                            e
+                        ))
+                    })?
+                    .trim_end_matches(['\r', '\n']);
+                let (id_part, desc_part) = match header.find(|c: char| c.is_ascii_whitespace()) {
+                    Some(idx) => {
+                        let desc = header[idx..].trim();
+                        (&header[..idx], (!desc.is_empty()).then(|| desc.to_string()))
+                    }
+                    None => (header, None),
+                };
+                if id_part.is_empty() {
+                    return Err(AnnoRefineError::FastaParse(format!(
+                        "Empty FASTA record ID in {}",
+                        path_ref.display()
+                    )));
+                }
+                current = Some(FastaContigEntry {
+                    id: id_part.to_string(),
+                    description: desc_part,
+                    data_offset: offset,
+                    raw_byte_len: 0,
+                    seq_len: 0,
+                });
+            } else if let Some(entry) = current.as_mut() {
+                entry.raw_byte_len = offset - entry.data_offset;
+                for &b in &line_buf {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    entry.seq_len += 1;
+                    total_length += 1;
+                    match b.to_ascii_uppercase() {
+                        b'G' | b'C' => gc_count += 1,
+                        b'N' => n_count += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(entry) = current.take() {
+            debug!("Indexed sequence: {} (length: {})", entry.id, entry.seq_len);
+            sequence_order.push(entry.id.clone());
+            entries.insert(entry.id.clone(), entry);
+        }
+
+        let sequence_count = sequence_order.len();
+        if sequence_count == 0 {
+            return Err(AnnoRefineError::FastaParse(
+                "No sequences found in FASTA file".to_string(),
+            ));
+        }
+
+        info!(
+            "Successfully indexed {} sequences from FASTA file",
+            sequence_count
+        );
+
+        let gc_content = if total_length > 0 {
+            (gc_count as f64 / total_length as f64) * 100.0
+        } else {
+            0.0
+        };
+        let n_content = if total_length > 0 {
+            (n_count as f64 / total_length as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        Ok(Self {
+            path: path_ref.to_path_buf(),
+            sequence_order,
+            entries,
+            stats: SequenceStats {
+                sequence_count,
+                total_length,
+                gc_content,
+                n_content,
+            },
+        })
+    }
+
+    /// Return the sequence length (in bases) of `id`, if present.
+    pub fn contig_len(&self, id: &str) -> Option<u64> {
+        self.entries.get(id).map(|e| e.seq_len)
+    }
+
+    /// Load a single contig's sequence bytes from disk, stripping ASCII whitespace.
+    pub fn load_sequence(&self, id: &str) -> Result<GenomeSequence> {
+        let entry = self.entries.get(id).ok_or_else(|| {
+            AnnoRefineError::FastaParse(format!("Sequence '{}' not found in FASTA index", id))
+        })?;
+
+        let mut file = File::open(&self.path).map_err(|e| {
+            AnnoRefineError::FastaParse(format!(
+                "Failed to open FASTA file {}: {}",
+                self.path.display(),
+                e
+            ))
+        })?;
+        file.seek(SeekFrom::Start(entry.data_offset)).map_err(|e| {
+            AnnoRefineError::FastaParse(format!(
+                "Failed to seek sequence '{}' in {}: {}",
+                id,
+                self.path.display(),
+                e
+            ))
+        })?;
+
+        let mut sequence = Vec::with_capacity(entry.seq_len as usize);
+        let mut remaining = entry.raw_byte_len;
+        let mut chunk = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(chunk.len());
+            file.read_exact(&mut chunk[..to_read]).map_err(|e| {
+                AnnoRefineError::FastaParse(format!(
+                    "Failed to read sequence '{}' from {}: {}",
+                    id,
+                    self.path.display(),
+                    e
+                ))
+            })?;
+            for &b in &chunk[..to_read] {
+                if !b.is_ascii_whitespace() {
+                    sequence.push(b);
+                }
+            }
+            remaining -= to_read as u64;
+        }
+
+        Ok(GenomeSequence {
+            id: entry.id.clone(),
+            description: entry.description.clone(),
+            sequence,
+        })
+    }
+
+    /// Load a `Genome` containing only the requested contig.
+    pub fn load_single_contig_genome(&self, id: &str) -> Result<Genome> {
+        let seq = self.load_sequence(id)?;
+        let mut genome = Genome::new();
+        genome.add_sequence(seq);
+        Ok(genome)
+    }
+}
+
 /// Statistics about genome sequences
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SequenceStats {
     pub sequence_count: usize,
     pub total_length: usize,
@@ -172,5 +391,42 @@ mod tests {
         let seq1 = genome.get_sequence("seq1").unwrap();
         assert_eq!(seq1.sequence, b"ATGCATGC");
         assert_eq!(seq1.description, Some("Test sequence 1".to_string()));
+    }
+
+    #[test]
+    fn test_fasta_contig_index_matches_full_parse() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            ">chr1 First contig with description\r\nATGCN\r\ngc\r\n\r\nTA\n>chr2\nccggat\ntta\n>chr3 empty-desc  \nACGT"
+        )
+        .unwrap();
+        temp_file.flush().unwrap();
+
+        let full = parse_fasta_file(temp_file.path()).unwrap();
+        let full_stats = get_sequence_stats(&full);
+        let index = FastaContigIndex::from_path(temp_file.path()).unwrap();
+
+        assert_eq!(index.sequence_order, full.sequence_order);
+        assert_eq!(index.stats.sequence_count, full_stats.sequence_count);
+        assert_eq!(index.stats.total_length, full_stats.total_length);
+        assert!((index.stats.gc_content - full_stats.gc_content).abs() < 1e-9);
+        assert!((index.stats.n_content - full_stats.n_content).abs() < 1e-9);
+
+        for id in &full.sequence_order {
+            let expected = full.get_sequence(id).unwrap();
+            let loaded = index.load_sequence(id).unwrap();
+            assert_eq!(index.contig_len(id), Some(expected.sequence.len() as u64));
+            assert_eq!(loaded.id, expected.id);
+            assert_eq!(loaded.description, expected.description);
+            assert_eq!(loaded.sequence, expected.sequence);
+
+            let single = index.load_single_contig_genome(id).unwrap();
+            assert_eq!(single.sequence_order, vec![id.clone()]);
+            assert_eq!(single.get_sequence(id).unwrap().sequence, expected.sequence);
+        }
+
+        let empty_file = NamedTempFile::new().unwrap();
+        assert!(FastaContigIndex::from_path(empty_file.path()).is_err());
     }
 }

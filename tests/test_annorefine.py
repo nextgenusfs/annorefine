@@ -448,7 +448,8 @@ class TestAnnoRefine:
     def test_refine_novel_gene_detection_multi_exon_and_intronless(self, tmp_path):
         """End-to-end Python test for novel multi-exon and intronless gene model building."""
         seq = bytearray(b"C" * 1600)
-        orf = b"ATG" + b"GCA" * 78 + b"TAA"  # 240 bp complete ORF
+        orf = b"ATG" + b"GCA" * 78 + b"TAA"  # 240 bp complete ORF (multi-exon >= 150 bp)
+        orf_single = b"ATG" + b"GCA" * 98 + b"TAA"  # 300 bp complete ORF (single-exon >= 300 bp)
 
         # Novel 2-exon '+' gene: 101..=260, intron 261..=320 (GT-AG), 321..=480
         seq[140:260] = orf[:120]
@@ -456,8 +457,8 @@ class TestAnnoRefine:
         seq[318:320] = b"AG"
         seq[320:440] = orf[120:]
 
-        # Novel intronless '+' gene: 701..=1020 (CDS 731..=970)
-        seq[730:970] = orf
+        # Novel intronless '+' gene: 701..=1080 (CDS 731..=1030)
+        seq[730:1030] = orf_single
 
         fasta_path = tmp_path / "genome.fa"
         fasta_path.write_text(f">chr1\n{seq.decode()}\n")
@@ -478,7 +479,7 @@ class TestAnnoRefine:
             )
             records.append(
                 _bam_record(
-                    f"s{i}".encode(), 0, 700, 0x1 | 0x10 | 0x40, 60, [(320, "M")]
+                    f"s{i}".encode(), 0, 700, 0x1 | 0x10 | 0x40, 60, [(380, "M")]
                 )
             )
         _write_indexed_bam(bam_path, [("chr1", 1600)], records)
@@ -505,12 +506,13 @@ class TestAnnoRefine:
             for l in gff_lines
             if (cols := l.split("\t"))[2] == "exon"
         ]
-        assert exon_coords == [(101, 260), (321, 480), (701, 1020)]
+        assert exon_coords == [(101, 260), (321, 480), (701, 1080)]
 
     def test_denovo_standalone_and_with_existing_gff3(self, tmp_path):
         """Test standalone annorefine.denovo() without and with exclusion GFF3."""
         seq = bytearray(b"C" * 1600)
         orf = b"ATG" + b"GCA" * 78 + b"TAA"  # 240 bp complete ORF
+        orf_single = b"ATG" + b"GCA" * 98 + b"TAA"  # 300 bp complete ORF
 
         # 2-exon '+' gene: 101..=260, intron 261..=320 (GT-AG), 321..=480
         seq[140:260] = orf[:120]
@@ -518,8 +520,8 @@ class TestAnnoRefine:
         seq[318:320] = b"AG"
         seq[320:440] = orf[120:]
 
-        # Intronless '+' gene: 701..=1020 (CDS 731..=970)
-        seq[730:970] = orf
+        # Intronless '+' gene: 701..=1080 (CDS 731..=1030)
+        seq[730:1030] = orf_single
 
         fasta_path = tmp_path / "genome.fa"
         fasta_path.write_text(f">chr1\n{seq.decode()}\n")
@@ -530,10 +532,10 @@ class TestAnnoRefine:
         existing_gff = tmp_path / "existing.gff3"
         existing_gff.write_text(
             "##gff-version 3\n"
-            "chr1\ttest\tgene\t701\t1020\t.\t+\t.\tID=g_exist\n"
-            "chr1\ttest\tmRNA\t701\t1020\t.\t+\t.\tID=t_exist;Parent=g_exist\n"
-            "chr1\ttest\texon\t701\t1020\t.\t+\t.\tID=e_exist;Parent=t_exist\n"
-            "chr1\ttest\tCDS\t731\t970\t.\t+\t0\tID=c_exist;Parent=t_exist\n"
+            "chr1\ttest\tgene\t701\t1080\t.\t+\t.\tID=g_exist\n"
+            "chr1\ttest\tmRNA\t701\t1080\t.\t+\t.\tID=t_exist;Parent=g_exist\n"
+            "chr1\ttest\texon\t701\t1080\t.\t+\t.\tID=e_exist;Parent=t_exist\n"
+            "chr1\ttest\tCDS\t731\t1030\t.\t+\t0\tID=c_exist;Parent=t_exist\n"
         )
 
         records = []
@@ -550,7 +552,7 @@ class TestAnnoRefine:
             )
             records.append(
                 _bam_record(
-                    f"s{i}".encode(), 0, 700, 0x1 | 0x10 | 0x40, 60, [(320, "M")]
+                    f"s{i}".encode(), 0, 700, 0x1 | 0x10 | 0x40, 60, [(380, "M")]
                 )
             )
         _write_indexed_bam(bam_path, [("chr1", 1600)], records)

@@ -1,17 +1,17 @@
 //! De novo (novel) gene model building from RNA-seq coverage islands and splice junctions.
 
 use crate::bam::BamReader;
+use crate::fasta::FastaContigIndex;
 use crate::refinement::{
     cds_regions_within_exons, find_longest_orf, transcript_to_genomic_coords, validate_splice_sites,
 };
 use crate::translation::{validate_cds, GeneticCode};
 use crate::types::{
-    reverse_complement_str, CdsRegion, Exon, GeneModel, Genome, GenomicInterval, LibraryType,
-    NovelGeneCandidate, RefinementConfig, Result, SpliceJunction, Strand, Transcript,
+    reverse_complement_str, AnnoRefineError, CdsRegion, Exon, GeneModel, Genome, GenomicInterval,
+    LibraryType, NovelGeneCandidate, RefinementConfig, Result, SpliceJunction, Strand, Transcript,
 };
 use log::{debug, info};
 use rayon::prelude::*;
-use rust_htslib::bam::record::Cigar;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -23,8 +23,29 @@ const MAX_SMALL_EXON_GAP: u64 = 18;
 /// Allow splice junction endpoints slightly outside a coverage island boundary to snap.
 const MAX_SPLICE_ANCHOR_GAP: u64 = 25;
 /// Require `support / (support + mean_intron_depth) >= MIN_SPLICE_FRACTION`.
-const MIN_SPLICE_FRACTION: f64 = 0.10;
-/// Minimum fraction of an internal exon's bases covered at `>= boundary_cov`.
+const MIN_SPLICE_FRACTION: f64 = 0.20;
+/// Require `support >= MIN_RELATIVE_JUNCTION_SUPPORT * min(left_flank_depth, right_flank_depth)`.
+const MIN_RELATIVE_JUNCTION_SUPPORT: f64 = 0.05;
+/// Continuous low-depth floor for intra-exon dip bridging and 5'/3' tapering.
+const LOW_BRIDGE_MIN_COV: u32 = 2;
+/// Minimum concordant paired-end fragments spanning an intra-exon gap.
+const MIN_PE_BRIDGE_COUNT: u32 = 2;
+/// Maximum `insert_size` considered a valid concordant cDNA fragment.
+const MAX_PE_FRAGMENT_LEN: i64 = 1000;
+/// Maximum gap length bridged by concordant paired-end fragments.
+const MAX_PE_BRIDGE_GAP: u64 = 300;
+/// Maximum gap length bridged by continuous `>= 2x` read coverage.
+const MAX_LOW_COV_BRIDGE_GAP: u64 = 100;
+/// Require `pe_min_depth >= MIN_PE_VALLEY_RATIO * min(left_edge, right_edge)`.
+const MIN_PE_VALLEY_RATIO: f64 = 0.10;
+/// Require `low_min_depth >= MIN_LOW_VALLEY_RATIO * min(left_edge, right_edge)`.
+const MIN_LOW_VALLEY_RATIO: f64 = 0.15;
+/// Maximum 5'/3' extension into contiguous `>= 2x` tapering coverage.
+const MAX_TAPER_EXTENSION: u64 = 200;
+/// Quiet gap (bp) after the last emitted island and splice acceptor before flushing a bundle.
+/// Strictly larger than `MAX_PE_BRIDGE_GAP + MAX_TAPER_EXTENSION` (500) and `MAX_3PRIME_STOP_EXTENSION` (300).
+const BUNDLE_FLUSH_GAP: u64 = 600;
+/// Minimum fraction of an internal exon's bases covered at `>= LOW_BRIDGE_MIN_COV`.
 const MIN_INTERNAL_EXON_COV_FRACTION: f64 = 0.70;
 /// Minimum length for internal exons bounded by canonical validated splice junctions.
 const MIN_INTERNAL_MICRO_EXON_VALIDATED: u64 = 3;
@@ -37,15 +58,31 @@ const MAX_3PRIME_STOP_EXTENSION: u64 = 300;
 /// Cap junctions per donor/acceptor site when a locus exceeds `MAX_LOCUS_JUNCTIONS_BEFORE_PRUNE`.
 const MAX_LOCUS_JUNCTIONS_BEFORE_PRUNE: usize = 500;
 const MAX_JUNCTIONS_PER_SITE: usize = 3;
-/// Minimum ORF length floor (bp), capped downward by `config.min_novel_gene_length`.
+/// Minimum ORF length floor (bp) for spliced multi-exon genes.
 const DEFAULT_MIN_NOVEL_ORF_LEN: usize = 150;
+/// Minimum ORF length floor (bp) for unspliced single-exon genes (capped by `min_novel_gene_length`).
+const DEFAULT_MIN_SINGLE_EXON_ORF_LEN: usize = 300;
 
-/// Run-length encoded coverage segment (`1`-based inclusive, `depth >= min_cov`).
+/// Compact run-length encoded coverage segment (`1`-based inclusive, `depth >= min_cov`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CoverageRun {
     pub start: u64,
-    pub end: u64,
+    pub len: u32,
     pub depth: u32,
+}
+
+impl CoverageRun {
+    #[inline]
+    pub(crate) fn from_range(start: u64, end: u64, depth: u32) -> Self {
+        debug_assert!(start <= end);
+        let len = (end - start + 1).min(u32::MAX as u64) as u32;
+        Self { start, len, depth }
+    }
+
+    #[inline]
+    pub(crate) fn end(&self) -> u64 {
+        self.start + u64::from(self.len) - 1
+    }
 }
 
 /// Contiguous transcribed island (`1`-based inclusive) with its RLE depth runs.
@@ -57,19 +94,33 @@ pub(crate) struct CoverageIsland {
 }
 
 impl CoverageIsland {
-    fn push_run(&mut self, start: u64, end: u64, depth: u32) {
+    fn push_run(&mut self, mut start: u64, end: u64, depth: u32) {
         if start > end {
             return;
         }
-        if let Some(last) = self.runs.last_mut() {
-            if last.depth == depth && start == last.end.saturating_add(1) {
-                last.end = end;
-                self.end = end;
-                return;
+        while start <= end {
+            let remaining = end - start + 1;
+            let chunk_len = remaining.min(u32::MAX as u64);
+            let chunk_end = start + chunk_len - 1;
+            if let Some(last) = self.runs.last_mut() {
+                if last.depth == depth
+                    && start == last.end().saturating_add(1)
+                    && u64::from(last.len) + chunk_len <= u64::from(u32::MAX)
+                {
+                    last.len += chunk_len as u32;
+                    self.end = chunk_end;
+                    start = chunk_end.saturating_add(1);
+                    continue;
+                }
             }
+            self.runs.push(CoverageRun {
+                start,
+                len: chunk_len as u32,
+                depth,
+            });
+            self.end = chunk_end;
+            start = chunk_end.saturating_add(1);
         }
-        self.runs.push(CoverageRun { start, end, depth });
-        self.end = end;
     }
 
     fn clip(&self, clip_start: u64, clip_end: u64) -> Option<Self> {
@@ -79,26 +130,22 @@ impl CoverageIsland {
             return None;
         }
         let mut runs = Vec::new();
-        let first_idx = self.runs.partition_point(|r| r.end < ov_start);
+        let first_idx = self.runs.partition_point(|r| r.end() < ov_start);
         for run in &self.runs[first_idx..] {
             if run.start > ov_end {
                 break;
             }
             let rs = run.start.max(ov_start);
-            let re = run.end.min(ov_end);
+            let re = run.end().min(ov_end);
             if rs <= re {
-                runs.push(CoverageRun {
-                    start: rs,
-                    end: re,
-                    depth: run.depth,
-                });
+                runs.push(CoverageRun::from_range(rs, re, run.depth));
             }
         }
         if runs.is_empty() {
             return None;
         }
         let start = runs.first().unwrap().start;
-        let end = runs.last().unwrap().end;
+        let end = runs.last().unwrap().end();
         Some(Self { start, end, runs })
     }
 }
@@ -163,15 +210,13 @@ impl SweepLineCoverage {
                 if let Some(island) = self.open_island.as_mut() {
                     island.push_run(run_start, run_end, depth);
                 } else {
-                    self.open_island = Some(CoverageIsland {
+                    let mut island = CoverageIsland {
                         start: run_start,
-                        end: run_end,
-                        runs: vec![CoverageRun {
-                            start: run_start,
-                            end: run_end,
-                            depth,
-                        }],
-                    });
+                        end: run_start,
+                        runs: Vec::new(),
+                    };
+                    island.push_run(run_start, run_end, depth);
+                    self.open_island = Some(island);
                 }
             }
             self.current_depth += delta;
@@ -184,14 +229,39 @@ impl SweepLineCoverage {
         }
     }
 
-    pub(crate) fn finish(mut self) -> Vec<CoverageIsland> {
+    #[inline]
+    pub(crate) fn has_open_island(&self) -> bool {
+        self.open_island.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn has_emitted_islands(&self) -> bool {
+        !self.islands.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn last_emitted_end(&self) -> Option<u64> {
+        self.islands.last().map(|isl| isl.end)
+    }
+
+    /// Drain emitted islands while retaining active `deltas` and sweep-line state.
+    pub(crate) fn take_emitted_islands(&mut self) -> Vec<CoverageIsland> {
+        std::mem::take(&mut self.islands)
+    }
+
+    pub(crate) fn finish_raw(mut self) -> Vec<CoverageIsland> {
         self.flush_before(u64::MAX);
         if let Some(island) = self.open_island.take() {
             self.islands.push(island);
         }
+        self.islands
+    }
 
-        let mut merged: Vec<CoverageIsland> = Vec::with_capacity(self.islands.len());
-        for island in self.islands {
+    #[cfg(test)]
+    pub(crate) fn finish(self) -> Vec<CoverageIsland> {
+        let islands = self.finish_raw();
+        let mut merged: Vec<CoverageIsland> = Vec::with_capacity(islands.len());
+        for island in islands {
             if let Some(prev) = merged.last_mut() {
                 if island.start > prev.end && island.start - prev.end - 1 <= MAX_SMALL_EXON_GAP {
                     prev.end = island.end;
@@ -282,14 +352,32 @@ impl ExistingIntervals {
         }
     }
 
-    fn overlaps(&self, start: u64, end: u64, strand: Strand) -> bool {
-        let list = match strand {
+    fn list_for(&self, strand: Strand) -> &[(u64, u64)] {
+        match strand {
             Strand::Forward => &self.fwd,
             Strand::Reverse => &self.rev,
             Strand::Unknown => &self.all,
-        };
+        }
+    }
+
+    fn overlaps(&self, start: u64, end: u64, strand: Strand) -> bool {
+        let list = self.list_for(strand);
         let idx = list.partition_point(|&(_, iv_end)| iv_end < start);
         idx < list.len() && list[idx].0 <= end
+    }
+
+    /// Return the end coordinate of the nearest existing interval strictly left of `start`.
+    fn left_bound(&self, start: u64, strand: Strand) -> Option<u64> {
+        let list = self.list_for(strand);
+        let idx = list.partition_point(|&(_, iv_end)| iv_end < start);
+        (idx > 0).then(|| list[idx - 1].1)
+    }
+
+    /// Return the start coordinate of the nearest existing interval strictly right of `end`.
+    fn right_bound(&self, end: u64, strand: Strand) -> Option<u64> {
+        let list = self.list_for(strand);
+        let idx = list.partition_point(|&(iv_start, _)| iv_start <= end);
+        (idx < list.len()).then(|| list[idx].0)
     }
 }
 
@@ -331,13 +419,13 @@ fn mean_depth_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> f
         if isl.start > end {
             break;
         }
-        let first_run = isl.runs.partition_point(|r| r.end < start);
+        let first_run = isl.runs.partition_point(|r| r.end() < start);
         for run in &isl.runs[first_run..] {
             if run.start > end {
                 break;
             }
             let ov_start = run.start.max(start);
-            let ov_end = run.end.min(end);
+            let ov_end = run.end().min(end);
             if ov_start <= ov_end {
                 sum_depth += (ov_end - ov_start + 1) as u128 * run.depth as u128;
             }
@@ -359,13 +447,13 @@ fn covered_fraction_in_interval(islands: &[CoverageIsland], start: u64, end: u64
         if isl.start > end {
             break;
         }
-        let first_run = isl.runs.partition_point(|r| r.end < start);
+        let first_run = isl.runs.partition_point(|r| r.end() < start);
         for run in &isl.runs[first_run..] {
             if run.start > end {
                 break;
             }
             let ov_start = run.start.max(start);
-            let ov_end = run.end.min(end);
+            let ov_end = run.end().min(end);
             if ov_start <= ov_end {
                 covered += ov_end - ov_start + 1;
             }
@@ -373,6 +461,315 @@ fn covered_fraction_in_interval(islands: &[CoverageIsland], start: u64, end: u64
     }
 
     covered as f64 / total_len
+}
+
+/// Return the minimum depth across `[start, end]`, or `0` if any base is uncovered.
+fn min_depth_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> u32 {
+    if start > end || islands.is_empty() {
+        return 0;
+    }
+
+    let mut cursor = start;
+    let mut min_depth = u32::MAX;
+    let first_isl = islands.partition_point(|isl| isl.end < start);
+    for isl in &islands[first_isl..] {
+        if isl.start > end {
+            break;
+        }
+        let first_run = isl.runs.partition_point(|r| r.end() < cursor);
+        for run in &isl.runs[first_run..] {
+            if run.start > end {
+                break;
+            }
+            if run.start > cursor {
+                return 0;
+            }
+            let re = run.end().min(end);
+            min_depth = min_depth.min(run.depth);
+            cursor = re.saturating_add(1);
+            if cursor > end {
+                return min_depth;
+            }
+        }
+    }
+
+    if cursor <= end {
+        0
+    } else {
+        min_depth
+    }
+}
+
+/// Extract clipped `CoverageRun`s overlapping `[start, end]` in ascending order.
+fn extract_runs_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> Vec<CoverageRun> {
+    if start > end || islands.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let first_isl = islands.partition_point(|isl| isl.end < start);
+    for isl in &islands[first_isl..] {
+        if isl.start > end {
+            break;
+        }
+        let first_run = isl.runs.partition_point(|r| r.end() < start);
+        for run in &isl.runs[first_run..] {
+            if run.start > end {
+                break;
+            }
+            let rs = run.start.max(start);
+            let re = run.end().min(end);
+            if rs <= re {
+                out.push(CoverageRun::from_range(rs, re, run.depth));
+            }
+        }
+    }
+    out
+}
+
+/// Derive raw `depth >= min_cov` islands directly from a lower-threshold island slice.
+fn extract_high_islands(low_islands: &[CoverageIsland], min_cov: u32) -> Vec<CoverageIsland> {
+    let mut out = Vec::new();
+    for isl in low_islands {
+        let mut open: Option<CoverageIsland> = None;
+        for run in &isl.runs {
+            if run.depth >= min_cov {
+                let run_end = run.end();
+                if let Some(cur) = open.as_mut() {
+                    if run.start == cur.end.saturating_add(1) {
+                        cur.push_run(run.start, run_end, run.depth);
+                        continue;
+                    }
+                    out.push(open.take().unwrap());
+                }
+                let mut cur = CoverageIsland {
+                    start: run.start,
+                    end: run.start,
+                    runs: Vec::new(),
+                };
+                cur.push_run(run.start, run_end, run.depth);
+                open = Some(cur);
+            } else if let Some(cur) = open.take() {
+                out.push(cur);
+            }
+        }
+        if let Some(cur) = open {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+struct BridgeCtx<'a> {
+    low_islands: &'a [CoverageIsland],
+    pe_islands: &'a [CoverageIsland],
+    channel_strand: Strand,
+    chromosome: &'a str,
+    config: &'a RefinementConfig,
+    genome: &'a Genome,
+}
+
+fn gap_has_intron_guard(guards: &[(u64, u64)], prev_end: u64, next_start: u64) -> bool {
+    let don_lo = prev_end.saturating_sub(MAX_SPLICE_ANCHOR_GAP);
+    let don_hi = prev_end.saturating_add(MAX_SPLICE_ANCHOR_GAP);
+    let acc_lo = next_start.saturating_sub(MAX_SPLICE_ANCHOR_GAP);
+    let acc_hi = next_start.saturating_add(MAX_SPLICE_ANCHOR_GAP);
+    let start_idx = guards.partition_point(|&(don, _)| don < don_lo);
+    for &(don, acc) in &guards[start_idx..] {
+        if don > don_hi {
+            break;
+        }
+        if acc >= acc_lo && acc <= acc_hi {
+            return true;
+        }
+    }
+    false
+}
+
+/// Merge adjacent high-coverage islands separated by tiny gaps, paired-end bridged dips,
+/// or short continuous low-coverage intra-exon valleys while guarding against bridging
+/// canonical introns or deep intergenic valleys between distinct genes.
+fn bridge_intra_exon_dips(
+    high_islands: Vec<CoverageIsland>,
+    raw_junctions: &HashMap<(u64, u64), u32>,
+    ctx: &BridgeCtx<'_>,
+) -> Vec<CoverageIsland> {
+    if high_islands.len() <= 1 {
+        return high_islands;
+    }
+
+    let min_guard_sup = if ctx.config.validate_splice_sites {
+        2
+    } else {
+        ctx.config.min_splice_support.max(2)
+    };
+    let mut guards: Vec<(u64, u64)> = raw_junctions
+        .iter()
+        .filter_map(|(&(donor_pos, acceptor_pos), &support)| {
+            if support < min_guard_sup || acceptor_pos <= donor_pos + 1 {
+                return None;
+            }
+            let intron_len = acceptor_pos - donor_pos - 1;
+            if !(MIN_NOVEL_INTRON_LEN..=MAX_NOVEL_INTRON_LEN).contains(&intron_len) {
+                return None;
+            }
+            if ctx.config.validate_splice_sites {
+                let valid = if ctx.channel_strand == Strand::Unknown {
+                    validate_splice_sites(
+                        donor_pos,
+                        acceptor_pos,
+                        Strand::Forward,
+                        ctx.chromosome,
+                        ctx.genome,
+                    ) || validate_splice_sites(
+                        donor_pos,
+                        acceptor_pos,
+                        Strand::Reverse,
+                        ctx.chromosome,
+                        ctx.genome,
+                    )
+                } else {
+                    validate_splice_sites(
+                        donor_pos,
+                        acceptor_pos,
+                        ctx.channel_strand,
+                        ctx.chromosome,
+                        ctx.genome,
+                    )
+                };
+                if !valid {
+                    return None;
+                }
+            }
+            Some((donor_pos, acceptor_pos))
+        })
+        .collect();
+    guards.sort_unstable();
+
+    let mut merged: Vec<CoverageIsland> = Vec::with_capacity(high_islands.len());
+    for next in high_islands {
+        if let Some(prev) = merged.last_mut() {
+            if next.start <= prev.end.saturating_add(1) {
+                prev.end = prev.end.max(next.end);
+                prev.runs.extend(next.runs);
+                continue;
+            }
+            let gs = prev.end + 1;
+            let ge = next.start - 1;
+            let glen = ge - gs + 1;
+
+            if glen <= MAX_SMALL_EXON_GAP {
+                let low_runs = extract_runs_in_interval(ctx.low_islands, gs, ge);
+                prev.runs.extend(low_runs);
+                prev.runs.extend(next.runs);
+                prev.end = next.end;
+                continue;
+            }
+
+            if glen <= MAX_PE_BRIDGE_GAP && !gap_has_intron_guard(&guards, prev.end, next.start) {
+                let left_edge = mean_depth_in_interval(
+                    std::slice::from_ref(prev),
+                    prev.end.saturating_sub(24).max(prev.start),
+                    prev.end,
+                );
+                let right_edge = mean_depth_in_interval(
+                    std::slice::from_ref(&next),
+                    next.start,
+                    next.start.saturating_add(24).min(next.end),
+                );
+                let flank_min = left_edge.min(right_edge);
+
+                let pe_min = min_depth_in_interval(ctx.pe_islands, gs, ge);
+                let pe_ok = pe_min >= MIN_PE_BRIDGE_COUNT
+                    && (pe_min as f64) >= MIN_PE_VALLEY_RATIO * flank_min;
+
+                let low_ok = glen <= MAX_LOW_COV_BRIDGE_GAP && {
+                    let low_min = min_depth_in_interval(ctx.low_islands, gs, ge);
+                    low_min >= LOW_BRIDGE_MIN_COV
+                        && (low_min as f64) >= MIN_LOW_VALLEY_RATIO * flank_min
+                };
+
+                if pe_ok || low_ok {
+                    let low_runs = extract_runs_in_interval(ctx.low_islands, gs, ge);
+                    prev.runs.extend(low_runs);
+                    prev.runs.extend(next.runs);
+                    prev.end = next.end;
+                    continue;
+                }
+            }
+        }
+        merged.push(next);
+    }
+
+    merged
+}
+
+/// Extend 5'/3' terminal exon ends into contiguous tapering `>= LOW_BRIDGE_MIN_COV` coverage
+/// up to `MAX_TAPER_EXTENSION` bp without colliding with neighboring high-coverage islands,
+/// split-locus bounds, or existing annotations.
+fn extend_terminal_exons_into_taper(
+    exons: &mut [Exon],
+    high_islands: &[CoverageIsland],
+    low_islands: &[CoverageIsland],
+    existing: &ExistingIntervals,
+    overlap_strand: Strand,
+    taper_bounds: (u64, u64),
+) {
+    if exons.is_empty() || low_islands.is_empty() {
+        return;
+    }
+
+    // Left (5' on `+`, 3' on `-`) extension
+    let cur_start = exons[0].start;
+    let low_left_idx = low_islands.partition_point(|isl| isl.end < cur_start);
+    if let Some(low_isl) = low_islands
+        .get(low_left_idx)
+        .filter(|isl| isl.start <= cur_start && cur_start <= isl.end)
+    {
+        let prev_high_idx = high_islands.partition_point(|isl| isl.end < cur_start);
+        let prev_high_bound = if prev_high_idx > 0 {
+            high_islands[prev_high_idx - 1].end.saturating_add(1)
+        } else {
+            1
+        };
+        let existing_bound = existing
+            .left_bound(cur_start, overlap_strand)
+            .map_or(1, |b| b.saturating_add(1));
+        let min_allowed = low_isl
+            .start
+            .max(prev_high_bound)
+            .max(existing_bound)
+            .max(taper_bounds.0)
+            .max(cur_start.saturating_sub(MAX_TAPER_EXTENSION));
+        if min_allowed < cur_start {
+            exons[0].start = min_allowed;
+        }
+    }
+
+    // Right (3' on `+`, 5' on `-`) extension
+    let last_idx = exons.len() - 1;
+    let cur_end = exons[last_idx].end;
+    let low_right_idx = low_islands.partition_point(|isl| isl.end < cur_end);
+    if let Some(low_isl) = low_islands
+        .get(low_right_idx)
+        .filter(|isl| isl.start <= cur_end && cur_end <= isl.end)
+    {
+        let next_high_idx = high_islands.partition_point(|isl| isl.start <= cur_end);
+        let next_high_bound = high_islands
+            .get(next_high_idx)
+            .map_or(u64::MAX, |isl| isl.start.saturating_sub(1));
+        let existing_bound = existing
+            .right_bound(cur_end, overlap_strand)
+            .map_or(u64::MAX, |b| b.saturating_sub(1));
+        let max_allowed = low_isl
+            .end
+            .min(next_high_bound)
+            .min(existing_bound)
+            .min(taper_bounds.1)
+            .min(cur_end.saturating_add(MAX_TAPER_EXTENSION));
+        if max_allowed > cur_end {
+            exons[last_idx].end = max_allowed;
+        }
+    }
 }
 
 /// Compute `(mean_coverage, exact_lower_median_coverage)` over all exonic bases,
@@ -393,13 +790,13 @@ pub(crate) fn coverage_stats_for_exons(islands: &[CoverageIsland], exons: &[Exon
             if isl.start > exon.end {
                 break;
             }
-            let first_run = isl.runs.partition_point(|r| r.end < exon.start);
+            let first_run = isl.runs.partition_point(|r| r.end() < exon.start);
             for run in &isl.runs[first_run..] {
                 if run.start > exon.end {
                     break;
                 }
                 let ov_start = run.start.max(exon.start);
-                let ov_end = run.end.min(exon.end);
+                let ov_end = run.end().min(exon.end);
                 if ov_start <= ov_end {
                     let len = ov_end - ov_start + 1;
                     covered_len += len;
@@ -479,13 +876,13 @@ fn find_min_coverage_pos(islands: &[CoverageIsland], start: u64, end: u64) -> u6
         if isl.start > end {
             break;
         }
-        let first_run = isl.runs.partition_point(|r| r.end < start);
+        let first_run = isl.runs.partition_point(|r| r.end() < start);
         for run in &isl.runs[first_run..] {
             if run.start > end {
                 break;
             }
             let rs = run.start.max(start);
-            let re = run.end.min(end);
+            let re = run.end().min(end);
             if rs > cursor {
                 let gap_len = rs - cursor;
                 if gap_len > best_zero_len {
@@ -569,6 +966,7 @@ fn prune_locus_junctions(junctions: Vec<AnchoredJunction>) -> Vec<AnchoredJuncti
 /// and find the highest-supported compatible exon chain via weighted DAG dynamic programming.
 pub(crate) fn assemble_locus_exons(
     islands: &[CoverageIsland],
+    continuity_islands: &[CoverageIsland],
     raw_junctions: Vec<SpliceJunction>,
     min_terminal_exon_length: u64,
     min_internal_exon_length: u64,
@@ -643,7 +1041,8 @@ pub(crate) fn assemble_locus_exons(
             if exon_len < min_internal_exon_length {
                 continue;
             }
-            let cov_frac = covered_fraction_in_interval(islands, jp.acceptor_pos, ji.donor_pos);
+            let cov_frac =
+                covered_fraction_in_interval(continuity_islands, jp.acceptor_pos, ji.donor_pos);
             if cov_frac < MIN_INTERNAL_EXON_COV_FRACTION {
                 continue;
             }
@@ -1008,7 +1407,12 @@ fn candidate_to_gene_model(
     existing: &ExistingIntervals,
     overlap_check_strand: Strand,
 ) -> Result<Option<(GeneModel, f64, u64)>> {
-    let min_orf_len = DEFAULT_MIN_NOVEL_ORF_LEN.min(config.min_novel_gene_length as usize);
+    let default_orf_floor = if candidate.exons.len() > 1 {
+        DEFAULT_MIN_NOVEL_ORF_LEN
+    } else {
+        DEFAULT_MIN_SINGLE_EXON_ORF_LEN
+    };
+    let min_orf_len = default_orf_floor.min(config.min_novel_gene_length as usize);
     let fwd_seq = match extract_spliced_sequence(&candidate.exons, &candidate.chromosome, genome) {
         Some(s) => s,
         None => return Ok(None),
@@ -1194,12 +1598,13 @@ struct ChannelCtx<'a> {
     config: &'a RefinementConfig,
     genome: &'a Genome,
     opp_islands: Option<&'a [CoverageIsland]>,
+    low_islands: &'a [CoverageIsland],
 }
 
 fn process_channel(
     ctx: &ChannelCtx<'_>,
     channel_strand: Strand,
-    islands: Vec<CoverageIsland>,
+    islands: &[CoverageIsland],
     raw_junctions: HashMap<(u64, u64), u32>,
 ) -> Result<Vec<(GeneModel, f64, u64)>> {
     let &ChannelCtx {
@@ -1209,6 +1614,7 @@ fn process_channel(
         config,
         genome,
         opp_islands,
+        low_islands,
     } = ctx;
     if islands.is_empty() {
         return Ok(Vec::new());
@@ -1260,16 +1666,28 @@ fn process_channel(
             }
         }
 
-        let Some(di) = find_donor_island(&islands, donor_pos) else {
+        let Some(di) = find_donor_island(islands, donor_pos) else {
             continue;
         };
-        let Some(ai) = find_acceptor_island(&islands, acceptor_pos) else {
+        let Some(ai) = find_acceptor_island(islands, acceptor_pos) else {
             continue;
         };
 
-        let intron_depth = mean_depth_in_interval(&islands, donor_pos + 1, acceptor_pos - 1);
+        let intron_depth = mean_depth_in_interval(low_islands, donor_pos + 1, acceptor_pos - 1);
         let splice_frac = support_count as f64 / (support_count as f64 + intron_depth);
         if splice_frac < MIN_SPLICE_FRACTION {
+            continue;
+        }
+
+        let left_flank =
+            mean_depth_in_interval(low_islands, donor_pos.saturating_sub(9).max(1), donor_pos);
+        let right_flank = mean_depth_in_interval(
+            low_islands,
+            acceptor_pos,
+            acceptor_pos.saturating_add(9).min(chrom_len),
+        );
+        let flank_min = left_flank.min(right_flank);
+        if (support_count as f64) < MIN_RELATIVE_JUNCTION_SUPPORT * flank_min {
             continue;
         }
 
@@ -1315,78 +1733,89 @@ fn process_channel(
             .collect();
         let junctions = comp_junctions.remove(&root).unwrap_or_default();
 
-        let sub_loci: Vec<(Strand, Vec<CoverageIsland>, Vec<SpliceJunction>)> =
-            if channel_strand == Strand::Unknown && !junctions.is_empty() {
-                let fwd_j: Vec<SpliceJunction> = junctions
-                    .iter()
-                    .filter(|j| j.strand == Strand::Forward)
-                    .cloned()
-                    .collect();
-                let rev_j: Vec<SpliceJunction> = junctions
-                    .iter()
-                    .filter(|j| j.strand == Strand::Reverse)
-                    .cloned()
-                    .collect();
+        type SubLocus = (Strand, Vec<CoverageIsland>, Vec<SpliceJunction>, (u64, u64));
+        let sub_loci: Vec<SubLocus> = if channel_strand == Strand::Unknown && !junctions.is_empty()
+        {
+            let fwd_j: Vec<SpliceJunction> = junctions
+                .iter()
+                .filter(|j| j.strand == Strand::Forward)
+                .cloned()
+                .collect();
+            let rev_j: Vec<SpliceJunction> = junctions
+                .iter()
+                .filter(|j| j.strand == Strand::Reverse)
+                .cloned()
+                .collect();
 
-                if !fwd_j.is_empty() && !rev_j.is_empty() {
-                    let comp_start = comp_islands.first().unwrap().start;
-                    let comp_end = comp_islands.last().unwrap().end;
-                    let fwd_min_don = fwd_j.iter().map(|j| j.donor_pos).min().unwrap();
-                    let fwd_max_acc = fwd_j.iter().map(|j| j.acceptor_pos).max().unwrap();
-                    let rev_min_don = rev_j.iter().map(|j| j.donor_pos).min().unwrap();
-                    let rev_max_acc = rev_j.iter().map(|j| j.acceptor_pos).max().unwrap();
+            if !fwd_j.is_empty() && !rev_j.is_empty() {
+                let comp_start = comp_islands.first().unwrap().start;
+                let comp_end = comp_islands.last().unwrap().end;
+                let fwd_min_don = fwd_j.iter().map(|j| j.donor_pos).min().unwrap();
+                let fwd_max_acc = fwd_j.iter().map(|j| j.acceptor_pos).max().unwrap();
+                let rev_min_don = rev_j.iter().map(|j| j.donor_pos).min().unwrap();
+                let rev_max_acc = rev_j.iter().map(|j| j.acceptor_pos).max().unwrap();
 
-                    if fwd_max_acc < rev_min_don {
-                        let split_pos =
-                            find_min_coverage_pos(&comp_islands, fwd_max_acc, rev_min_don - 1);
-                        let left_isl: Vec<CoverageIsland> = comp_islands
-                            .iter()
-                            .filter_map(|isl| isl.clip(comp_start, split_pos))
-                            .collect();
-                        let right_isl: Vec<CoverageIsland> = comp_islands
-                            .iter()
-                            .filter_map(|isl| isl.clip(split_pos.saturating_add(1), comp_end))
-                            .collect();
-                        vec![
-                            (Strand::Forward, left_isl, fwd_j),
-                            (Strand::Reverse, right_isl, rev_j),
-                        ]
-                    } else if rev_max_acc < fwd_min_don {
-                        let split_pos =
-                            find_min_coverage_pos(&comp_islands, rev_max_acc, fwd_min_don - 1);
-                        let left_isl: Vec<CoverageIsland> = comp_islands
-                            .iter()
-                            .filter_map(|isl| isl.clip(comp_start, split_pos))
-                            .collect();
-                        let right_isl: Vec<CoverageIsland> = comp_islands
-                            .iter()
-                            .filter_map(|isl| isl.clip(split_pos.saturating_add(1), comp_end))
-                            .collect();
-                        vec![
-                            (Strand::Reverse, left_isl, rev_j),
-                            (Strand::Forward, right_isl, fwd_j),
-                        ]
-                    } else {
-                        let fwd_sup: u64 = fwd_j.iter().map(|j| j.support_count as u64).sum();
-                        let rev_sup: u64 = rev_j.iter().map(|j| j.support_count as u64).sum();
-                        if rev_sup > fwd_sup {
-                            vec![(Strand::Reverse, comp_islands, rev_j)]
-                        } else {
-                            vec![(Strand::Forward, comp_islands, fwd_j)]
-                        }
-                    }
-                } else if !fwd_j.is_empty() {
-                    vec![(Strand::Forward, comp_islands, fwd_j)]
-                } else if !rev_j.is_empty() {
-                    vec![(Strand::Reverse, comp_islands, rev_j)]
+                if fwd_max_acc < rev_min_don {
+                    let split_pos =
+                        find_min_coverage_pos(&comp_islands, fwd_max_acc, rev_min_don - 1);
+                    let left_isl: Vec<CoverageIsland> = comp_islands
+                        .iter()
+                        .filter_map(|isl| isl.clip(comp_start, split_pos))
+                        .collect();
+                    let right_isl: Vec<CoverageIsland> = comp_islands
+                        .iter()
+                        .filter_map(|isl| isl.clip(split_pos.saturating_add(1), comp_end))
+                        .collect();
+                    vec![
+                        (Strand::Forward, left_isl, fwd_j, (1, split_pos)),
+                        (
+                            Strand::Reverse,
+                            right_isl,
+                            rev_j,
+                            (split_pos.saturating_add(1), chrom_len),
+                        ),
+                    ]
+                } else if rev_max_acc < fwd_min_don {
+                    let split_pos =
+                        find_min_coverage_pos(&comp_islands, rev_max_acc, fwd_min_don - 1);
+                    let left_isl: Vec<CoverageIsland> = comp_islands
+                        .iter()
+                        .filter_map(|isl| isl.clip(comp_start, split_pos))
+                        .collect();
+                    let right_isl: Vec<CoverageIsland> = comp_islands
+                        .iter()
+                        .filter_map(|isl| isl.clip(split_pos.saturating_add(1), comp_end))
+                        .collect();
+                    vec![
+                        (Strand::Reverse, left_isl, rev_j, (1, split_pos)),
+                        (
+                            Strand::Forward,
+                            right_isl,
+                            fwd_j,
+                            (split_pos.saturating_add(1), chrom_len),
+                        ),
+                    ]
                 } else {
-                    vec![(Strand::Unknown, comp_islands, junctions)]
+                    let fwd_sup: u64 = fwd_j.iter().map(|j| j.support_count as u64).sum();
+                    let rev_sup: u64 = rev_j.iter().map(|j| j.support_count as u64).sum();
+                    if rev_sup > fwd_sup {
+                        vec![(Strand::Reverse, comp_islands, rev_j, (1, chrom_len))]
+                    } else {
+                        vec![(Strand::Forward, comp_islands, fwd_j, (1, chrom_len))]
+                    }
                 }
+            } else if !fwd_j.is_empty() {
+                vec![(Strand::Forward, comp_islands, fwd_j, (1, chrom_len))]
+            } else if !rev_j.is_empty() {
+                vec![(Strand::Reverse, comp_islands, rev_j, (1, chrom_len))]
             } else {
-                vec![(channel_strand, comp_islands, junctions)]
-            };
+                vec![(Strand::Unknown, comp_islands, junctions, (1, chrom_len))]
+            }
+        } else {
+            vec![(channel_strand, comp_islands, junctions, (1, chrom_len))]
+        };
 
-        for (locus_strand, sub_islands, sub_junctions) in sub_loci {
+        for (locus_strand, sub_islands, sub_junctions, taper_bounds) in sub_loci {
             if sub_islands.is_empty() {
                 continue;
             }
@@ -1401,11 +1830,12 @@ fn process_channel(
             };
             let assembled = assemble_locus_exons(
                 &sub_islands,
+                low_islands,
                 sub_junctions,
                 config.min_exon_length,
                 min_internal_exon_len,
             );
-            for (exons, chain_junctions) in assembled {
+            for (mut exons, chain_junctions) in assembled {
                 if exons.is_empty() {
                     continue;
                 }
@@ -1444,6 +1874,21 @@ fn process_channel(
                     }
                 }
 
+                let orig_start = exons.first().unwrap().start;
+                let orig_end = exons.last().unwrap().end;
+                if existing.overlaps(orig_start, orig_end, locus_strand) {
+                    continue;
+                }
+
+                extend_terminal_exons_into_taper(
+                    &mut exons,
+                    islands,
+                    low_islands,
+                    existing,
+                    locus_strand,
+                    taper_bounds,
+                );
+
                 let start = exons.first().unwrap().start;
                 let end = exons.last().unwrap().end;
                 if existing.overlaps(start, end, locus_strand) {
@@ -1477,59 +1922,196 @@ fn process_channel(
     Ok(accepted)
 }
 
-fn process_cigar_for_novel<'a>(
-    ops: impl Iterator<Item = &'a Cigar>,
+/// Accumulate exon blocks into `low_cov` and valid splice junctions into `junction_counts`
+/// directly from packed BAM CIGAR words without unpacking a `CigarString`.
+/// Returns the maximum splice acceptor coordinate recorded (or `0`).
+fn process_raw_cigar_for_novel(
+    raw_cigar: &[u32],
     alignment_start: u64,
-    cov_builder: &mut SweepLineCoverage,
+    low_cov: &mut SweepLineCoverage,
     junction_counts: &mut HashMap<(u64, u64), u32>,
-) {
+) -> u64 {
     let mut current_pos = alignment_start;
-    for op in ops {
-        match *op {
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) => {
-                let len = len as u64;
+    let mut max_acceptor = 0u64;
+    for &c in raw_cigar {
+        let len = (c >> 4) as u64;
+        match c & 0b1111 {
+            0 | 7 | 8 => {
+                // M, =, X
                 if len > 0 {
-                    cov_builder.add_block(current_pos, current_pos + len - 1);
+                    let block_end = current_pos + len - 1;
+                    low_cov.add_block(current_pos, block_end);
                     current_pos += len;
                 }
             }
-            Cigar::RefSkip(len) => {
-                let len = len as u64;
+            3 => {
+                // N (RefSkip)
                 if (MIN_NOVEL_INTRON_LEN..=MAX_NOVEL_INTRON_LEN).contains(&len) && current_pos > 1 {
                     let donor_pos = current_pos - 1;
                     let acceptor_pos = current_pos + len;
                     *junction_counts
                         .entry((donor_pos, acceptor_pos))
                         .or_insert(0) += 1;
+                    if acceptor_pos > max_acceptor {
+                        max_acceptor = acceptor_pos;
+                    }
                 }
                 current_pos += len;
             }
-            Cigar::Del(len) => {
-                current_pos += len as u64;
+            2 => {
+                // D (Del)
+                current_pos += len;
             }
-            Cigar::Ins(_) | Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            _ => {
+                // I, S, H, P do not consume reference
+            }
         }
     }
+    max_acceptor
+}
+
+struct BundleCtx<'a> {
+    chromosome: &'a str,
+    chrom_len: u64,
+    boundary_cov: u32,
+    existing: &'a ExistingIntervals,
+    config: &'a RefinementConfig,
+    genome: &'a Genome,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_stranded_bundle(
+    ctx: &BundleCtx<'_>,
+    fwd_low: Vec<CoverageIsland>,
+    rev_low: Vec<CoverageIsland>,
+    fwd_pe: Vec<CoverageIsland>,
+    rev_pe: Vec<CoverageIsland>,
+    fwd_junctions: HashMap<(u64, u64), u32>,
+    rev_junctions: HashMap<(u64, u64), u32>,
+    accepted: &mut Vec<(GeneModel, f64, u64)>,
+) -> Result<()> {
+    if fwd_low.is_empty() && rev_low.is_empty() {
+        return Ok(());
+    }
+    let fwd_high = extract_high_islands(&fwd_low, ctx.boundary_cov);
+    let rev_high = extract_high_islands(&rev_low, ctx.boundary_cov);
+
+    let fwd_islands = bridge_intra_exon_dips(
+        fwd_high,
+        &fwd_junctions,
+        &BridgeCtx {
+            low_islands: &fwd_low,
+            pe_islands: &fwd_pe,
+            channel_strand: Strand::Forward,
+            chromosome: ctx.chromosome,
+            config: ctx.config,
+            genome: ctx.genome,
+        },
+    );
+    let rev_islands = bridge_intra_exon_dips(
+        rev_high,
+        &rev_junctions,
+        &BridgeCtx {
+            low_islands: &rev_low,
+            pe_islands: &rev_pe,
+            channel_strand: Strand::Reverse,
+            chromosome: ctx.chromosome,
+            config: ctx.config,
+            genome: ctx.genome,
+        },
+    );
+    let fwd_ctx = ChannelCtx {
+        chromosome: ctx.chromosome,
+        chrom_len: ctx.chrom_len,
+        existing: ctx.existing,
+        config: ctx.config,
+        genome: ctx.genome,
+        opp_islands: Some(&rev_islands),
+        low_islands: &fwd_low,
+    };
+    let rev_ctx = ChannelCtx {
+        chromosome: ctx.chromosome,
+        chrom_len: ctx.chrom_len,
+        existing: ctx.existing,
+        config: ctx.config,
+        genome: ctx.genome,
+        opp_islands: Some(&fwd_islands),
+        low_islands: &rev_low,
+    };
+    accepted.extend(process_channel(
+        &fwd_ctx,
+        Strand::Forward,
+        &fwd_islands,
+        fwd_junctions,
+    )?);
+    accepted.extend(process_channel(
+        &rev_ctx,
+        Strand::Reverse,
+        &rev_islands,
+        rev_junctions,
+    )?);
+    Ok(())
+}
+
+fn process_unstranded_bundle(
+    ctx: &BundleCtx<'_>,
+    unk_low: Vec<CoverageIsland>,
+    unk_pe: Vec<CoverageIsland>,
+    unk_junctions: HashMap<(u64, u64), u32>,
+    accepted: &mut Vec<(GeneModel, f64, u64)>,
+) -> Result<()> {
+    if unk_low.is_empty() {
+        return Ok(());
+    }
+    let unk_high = extract_high_islands(&unk_low, ctx.boundary_cov);
+    let unk_islands = bridge_intra_exon_dips(
+        unk_high,
+        &unk_junctions,
+        &BridgeCtx {
+            low_islands: &unk_low,
+            pe_islands: &unk_pe,
+            channel_strand: Strand::Unknown,
+            chromosome: ctx.chromosome,
+            config: ctx.config,
+            genome: ctx.genome,
+        },
+    );
+    let unk_ctx = ChannelCtx {
+        chromosome: ctx.chromosome,
+        chrom_len: ctx.chrom_len,
+        existing: ctx.existing,
+        config: ctx.config,
+        genome: ctx.genome,
+        opp_islands: None,
+        low_islands: &unk_low,
+    };
+    accepted.extend(process_channel(
+        &unk_ctx,
+        Strand::Unknown,
+        &unk_islands,
+        unk_junctions,
+    )?);
+    Ok(())
 }
 
 struct NovelRunCtx<'a> {
     existing_genes: &'a [GeneModel],
     bam_file_path: &'a Path,
-    genome: &'a Genome,
     config: &'a RefinementConfig,
     effective_library_type: LibraryType,
 }
 
-fn detect_novel_genes_on_chromosome(
+fn detect_novel_genes_on_chromosome_with_reader(
+    bam_reader: &mut BamReader,
     run_ctx: &NovelRunCtx<'_>,
+    genome: &Genome,
     chromosome: &str,
     bam_chrom: &str,
     chrom_len: u64,
 ) -> Result<Vec<GeneModel>> {
     let &NovelRunCtx {
         existing_genes,
-        bam_file_path,
-        genome,
+        bam_file_path: _,
         config,
         effective_library_type,
     } = run_ctx;
@@ -1538,7 +2120,6 @@ fn detect_novel_genes_on_chromosome(
         return Ok(Vec::new());
     }
 
-    let mut bam_reader = BamReader::new(bam_file_path)?;
     if !bam_reader.has_chromosome(bam_chrom) {
         debug!(
             "Skipping novel gene detection on '{}' (BAM contig '{}' not in header)",
@@ -1551,90 +2132,186 @@ fn detect_novel_genes_on_chromosome(
         .min_coverage
         .min(config.min_novel_gene_coverage)
         .max(1);
+    let low_cov_thresh = LOW_BRIDGE_MIN_COV.min(boundary_cov).max(1);
     let stranded = is_stranded_library(effective_library_type);
+    let existing = ExistingIntervals::from_genes(existing_genes, chromosome);
+    let bundle_ctx = BundleCtx {
+        chromosome,
+        chrom_len,
+        boundary_cov,
+        existing: &existing,
+        config,
+        genome,
+    };
 
-    let mut fwd_cov = SweepLineCoverage::new(chrom_len, boundary_cov);
-    let mut rev_cov = SweepLineCoverage::new(chrom_len, boundary_cov);
-    let mut unk_cov = SweepLineCoverage::new(chrom_len, boundary_cov);
+    let mut fwd_low_cov = SweepLineCoverage::new(chrom_len, low_cov_thresh);
+    let mut rev_low_cov = SweepLineCoverage::new(chrom_len, low_cov_thresh);
+    let mut unk_low_cov = SweepLineCoverage::new(chrom_len, low_cov_thresh);
+    let mut fwd_pe_cov = SweepLineCoverage::new(chrom_len, MIN_PE_BRIDGE_COUNT);
+    let mut rev_pe_cov = SweepLineCoverage::new(chrom_len, MIN_PE_BRIDGE_COUNT);
+    let mut unk_pe_cov = SweepLineCoverage::new(chrom_len, MIN_PE_BRIDGE_COUNT);
     let mut fwd_junctions: HashMap<(u64, u64), u32> = HashMap::new();
     let mut rev_junctions: HashMap<(u64, u64), u32> = HashMap::new();
     let mut unk_junctions: HashMap<(u64, u64), u32> = HashMap::new();
+    let mut max_junc_acceptor = 0u64;
+    let mut last_global_start = 0u64;
+    let mut accepted = Vec::new();
+    let mut bundle_err: Option<AnnoRefineError> = None;
 
     bam_reader.visit_chromosome_records(
         bam_chrom,
         effective_library_type,
         |start, tx_strand, record| {
-            let (cov, juncs) = if stranded {
+            if bundle_err.is_some() {
+                return;
+            }
+
+            if start > last_global_start {
+                if stranded {
+                    fwd_low_cov.advance_record_start(start);
+                    rev_low_cov.advance_record_start(start);
+                    fwd_pe_cov.advance_record_start(start);
+                    rev_pe_cov.advance_record_start(start);
+                } else {
+                    unk_low_cov.advance_record_start(start);
+                    unk_pe_cov.advance_record_start(start);
+                }
+                last_global_start = start;
+
+                let (has_open, has_data, max_end) = if stranded {
+                    let open = fwd_low_cov.has_open_island()
+                        || rev_low_cov.has_open_island()
+                        || fwd_pe_cov.has_open_island()
+                        || rev_pe_cov.has_open_island();
+                    let data = fwd_low_cov.has_emitted_islands()
+                        || rev_low_cov.has_emitted_islands()
+                        || fwd_pe_cov.has_emitted_islands()
+                        || rev_pe_cov.has_emitted_islands()
+                        || !fwd_junctions.is_empty()
+                        || !rev_junctions.is_empty();
+                    let end = [
+                        fwd_low_cov.last_emitted_end(),
+                        rev_low_cov.last_emitted_end(),
+                        fwd_pe_cov.last_emitted_end(),
+                        rev_pe_cov.last_emitted_end(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .fold(max_junc_acceptor, u64::max);
+                    (open, data, end)
+                } else {
+                    let open = unk_low_cov.has_open_island() || unk_pe_cov.has_open_island();
+                    let data = unk_low_cov.has_emitted_islands()
+                        || unk_pe_cov.has_emitted_islands()
+                        || !unk_junctions.is_empty();
+                    let end = [
+                        unk_low_cov.last_emitted_end(),
+                        unk_pe_cov.last_emitted_end(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .fold(max_junc_acceptor, u64::max);
+                    (open, data, end)
+                };
+
+                if !has_open && has_data && start > max_end.saturating_add(BUNDLE_FLUSH_GAP) {
+                    let res = if stranded {
+                        process_stranded_bundle(
+                            &bundle_ctx,
+                            fwd_low_cov.take_emitted_islands(),
+                            rev_low_cov.take_emitted_islands(),
+                            fwd_pe_cov.take_emitted_islands(),
+                            rev_pe_cov.take_emitted_islands(),
+                            std::mem::take(&mut fwd_junctions),
+                            std::mem::take(&mut rev_junctions),
+                            &mut accepted,
+                        )
+                    } else {
+                        process_unstranded_bundle(
+                            &bundle_ctx,
+                            unk_low_cov.take_emitted_islands(),
+                            unk_pe_cov.take_emitted_islands(),
+                            std::mem::take(&mut unk_junctions),
+                            &mut accepted,
+                        )
+                    };
+                    max_junc_acceptor = 0;
+                    if let Err(err) = res {
+                        bundle_err = Some(err);
+                        return;
+                    }
+                }
+            }
+
+            let (low_cov, pe_cov, juncs) = if stranded {
                 match tx_strand {
-                    Strand::Forward => (&mut fwd_cov, &mut fwd_junctions),
-                    Strand::Reverse => (&mut rev_cov, &mut rev_junctions),
+                    Strand::Forward => (&mut fwd_low_cov, &mut fwd_pe_cov, &mut fwd_junctions),
+                    Strand::Reverse => (&mut rev_low_cov, &mut rev_pe_cov, &mut rev_junctions),
                     Strand::Unknown => return,
                 }
             } else {
-                (&mut unk_cov, &mut unk_junctions)
+                (&mut unk_low_cov, &mut unk_pe_cov, &mut unk_junctions)
             };
-            cov.advance_record_start(start);
-            if let Some(cigar_view) = record.cigar_cached() {
-                process_cigar_for_novel(cigar_view.iter(), start, cov, juncs);
-            } else {
-                let cigar_owned = record.cigar();
-                process_cigar_for_novel(cigar_owned.iter(), start, cov, juncs);
+
+            let acc = process_raw_cigar_for_novel(record.raw_cigar(), start, low_cov, juncs);
+            if acc > max_junc_acceptor {
+                max_junc_acceptor = acc;
+            }
+            if record.is_proper_pair() && (1..=MAX_PE_FRAGMENT_LEN).contains(&record.insert_size())
+            {
+                let frag_end = start.saturating_add(record.insert_size() as u64 - 1);
+                pe_cov.add_block(start, frag_end);
             }
         },
     )?;
 
-    let existing = ExistingIntervals::from_genes(existing_genes, chromosome);
-    let mut accepted = Vec::new();
+    if let Some(err) = bundle_err {
+        return Err(err);
+    }
 
     if stranded {
-        let fwd_islands = fwd_cov.finish();
-        let rev_islands = rev_cov.finish();
-        let fwd_ctx = ChannelCtx {
-            chromosome,
-            chrom_len,
-            existing: &existing,
-            config,
-            genome,
-            opp_islands: Some(&rev_islands),
-        };
-        let rev_ctx = ChannelCtx {
-            chromosome,
-            chrom_len,
-            existing: &existing,
-            config,
-            genome,
-            opp_islands: Some(&fwd_islands),
-        };
-        accepted.extend(process_channel(
-            &fwd_ctx,
-            Strand::Forward,
-            fwd_islands.clone(),
+        process_stranded_bundle(
+            &bundle_ctx,
+            fwd_low_cov.finish_raw(),
+            rev_low_cov.finish_raw(),
+            fwd_pe_cov.finish_raw(),
+            rev_pe_cov.finish_raw(),
             fwd_junctions,
-        )?);
-        accepted.extend(process_channel(
-            &rev_ctx,
-            Strand::Reverse,
-            rev_islands,
             rev_junctions,
-        )?);
+            &mut accepted,
+        )?;
     } else {
-        let unk_ctx = ChannelCtx {
-            chromosome,
-            chrom_len,
-            existing: &existing,
-            config,
-            genome,
-            opp_islands: None,
-        };
-        accepted.extend(process_channel(
-            &unk_ctx,
-            Strand::Unknown,
-            unk_cov.finish(),
+        process_unstranded_bundle(
+            &bundle_ctx,
+            unk_low_cov.finish_raw(),
+            unk_pe_cov.finish_raw(),
             unk_junctions,
-        )?);
+            &mut accepted,
+        )?;
     }
 
     Ok(deduplicate_same_strand(accepted))
+}
+
+fn detect_novel_genes_on_chromosome(
+    run_ctx: &NovelRunCtx<'_>,
+    genome: &Genome,
+    chromosome: &str,
+    bam_chrom: &str,
+    chrom_len: u64,
+) -> Result<Vec<GeneModel>> {
+    if chrom_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bam_reader = BamReader::new(run_ctx.bam_file_path)?;
+    detect_novel_genes_on_chromosome_with_reader(
+        &mut bam_reader,
+        run_ctx,
+        genome,
+        chromosome,
+        bam_chrom,
+        chrom_len,
+    )
 }
 
 /// Detect novel multi-exon and intronless genes across all chromosomes in parallel.
@@ -1651,7 +2328,6 @@ pub fn detect_novel_genes(
     let run_ctx = NovelRunCtx {
         existing_genes,
         bam_file_path,
-        genome,
         config,
         effective_library_type,
     };
@@ -1670,9 +2346,78 @@ pub fn detect_novel_genes(
                 .unwrap_or(chromosome.as_str());
             let genes = detect_novel_genes_on_chromosome(
                 &run_ctx,
+                genome,
                 chromosome,
                 bam_chrom,
                 sequence.sequence.len() as u64,
+            )?;
+            Ok((idx, genes))
+        })
+        .collect();
+
+    let mut ordered = chrom_results?;
+    ordered.sort_by_key(|(idx, _)| *idx);
+
+    let mut novel_genes = Vec::new();
+    for (_, genes) in ordered {
+        novel_genes.extend(genes);
+    }
+
+    info!(
+        "Novel gene detection complete: {} candidates found",
+        novel_genes.len()
+    );
+    Ok(novel_genes)
+}
+
+/// Detect novel genes across all chromosomes in parallel, loading only one contig
+/// sequence from the indexed FASTA per active worker thread.
+pub fn detect_novel_genes_from_fasta(
+    config: &RefinementConfig,
+    contig_map: &HashMap<String, String>,
+    existing_genes: &[GeneModel],
+    bam_file_path: &Path,
+    fasta_index: &FastaContigIndex,
+    effective_library_type: LibraryType,
+) -> Result<Vec<GeneModel>> {
+    info!("Scanning chromosomes for novel gene candidates...");
+
+    let run_ctx = NovelRunCtx {
+        existing_genes,
+        bam_file_path,
+        config,
+        effective_library_type,
+    };
+
+    let chrom_results: Result<Vec<(usize, Vec<GeneModel>)>> = fasta_index
+        .sequence_order
+        .par_iter()
+        .enumerate()
+        .map(|(idx, chromosome)| {
+            let chrom_len = fasta_index.contig_len(chromosome).unwrap_or(0);
+            if chrom_len == 0 {
+                return Ok((idx, Vec::new()));
+            }
+            let bam_chrom = contig_map
+                .get(chromosome)
+                .map(String::as_str)
+                .unwrap_or(chromosome.as_str());
+            let mut bam_reader = BamReader::new(run_ctx.bam_file_path)?;
+            if !bam_reader.has_chromosome(bam_chrom) {
+                debug!(
+                    "Skipping novel gene detection on '{}' (BAM contig '{}' not in header)",
+                    chromosome, bam_chrom
+                );
+                return Ok((idx, Vec::new()));
+            }
+            let single_genome = fasta_index.load_single_contig_genome(chromosome)?;
+            let genes = detect_novel_genes_on_chromosome_with_reader(
+                &mut bam_reader,
+                &run_ctx,
+                &single_genome,
+                chromosome,
+                bam_chrom,
+                chrom_len,
             )?;
             Ok((idx, genes))
         })
@@ -1720,21 +2465,9 @@ mod tests {
         assert_eq!(
             islands[0].runs,
             vec![
-                CoverageRun {
-                    start: 10,
-                    end: 14,
-                    depth: 3
-                },
-                CoverageRun {
-                    start: 15,
-                    end: 24,
-                    depth: 4
-                },
-                CoverageRun {
-                    start: 25,
-                    end: 29,
-                    depth: 3
-                },
+                CoverageRun::from_range(10, 14, 3),
+                CoverageRun::from_range(15, 24, 4),
+                CoverageRun::from_range(25, 29, 3),
             ]
         );
         // Second island merged across the 5-bp gap 70..=74
@@ -1744,26 +2477,86 @@ mod tests {
     }
 
     #[test]
+    fn test_coverage_run_size_and_extract_high_islands_equivalence() {
+        assert_eq!(std::mem::size_of::<CoverageRun>(), 16);
+
+        let mut low = SweepLineCoverage::new(500, 2);
+        let mut high = SweepLineCoverage::new(500, 5);
+        let blocks = [
+            (10, 60),
+            (10, 60),
+            (20, 40),
+            (20, 40),
+            (20, 40),
+            (30, 35),
+            (45, 55),
+            (45, 55),
+            (45, 55),
+            (100, 120),
+            (100, 120),
+        ];
+        for &(s, e) in &blocks {
+            low.advance_record_start(s);
+            high.advance_record_start(s);
+            low.add_block(s, e);
+            high.add_block(s, e);
+        }
+
+        let low_islands = low.finish_raw();
+        let expected_high = high.finish_raw();
+        let derived_high = extract_high_islands(&low_islands, 5);
+        assert_eq!(derived_high, expected_high);
+    }
+
+    #[test]
+    fn test_sweep_line_take_emitted_islands_preserves_1x_deltas() {
+        let mut cov = SweepLineCoverage::new(2000, 2);
+
+        // Bundle 1: depth-2 island at 10..=50
+        cov.advance_record_start(10);
+        cov.add_block(10, 50);
+        cov.add_block(10, 50);
+
+        // Lone 1x read starting at 20 extending far past bundle 1 (20..=900)
+        cov.advance_record_start(20);
+        cov.add_block(20, 900);
+
+        // Advance past bundle 1 flush gap; island 10..=50 is emitted, open_island is None,
+        // while the 1x background read delta (901: -1) remains active.
+        cov.advance_record_start(700);
+        assert!(!cov.has_open_island());
+        assert!(cov.has_emitted_islands());
+        assert_eq!(cov.last_emitted_end(), Some(50));
+        let first = cov.take_emitted_islands();
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].start, first[0].end), (10, 50));
+        assert_eq!(
+            first[0].runs,
+            vec![
+                CoverageRun::from_range(10, 19, 2),
+                CoverageRun::from_range(20, 50, 3),
+            ]
+        );
+        assert!(!cov.has_emitted_islands());
+
+        // Second read at 800..=860 overlaps the still-active 1x background read -> depth 2!
+        cov.advance_record_start(800);
+        cov.add_block(800, 860);
+        let second = cov.finish_raw();
+        assert_eq!(second.len(), 1);
+        assert_eq!((second[0].start, second[0].end), (800, 860));
+        assert_eq!(second[0].runs, vec![CoverageRun::from_range(800, 860, 2)]);
+    }
+
+    #[test]
     fn test_coverage_stats_mean_median_tapered_and_spike() {
         let islands = vec![CoverageIsland {
             start: 1,
             end: 100,
             runs: vec![
-                CoverageRun {
-                    start: 1,
-                    end: 20,
-                    depth: 5,
-                },
-                CoverageRun {
-                    start: 21,
-                    end: 70,
-                    depth: 10,
-                },
-                CoverageRun {
-                    start: 71,
-                    end: 90,
-                    depth: 100,
-                },
+                CoverageRun::from_range(1, 20, 5),
+                CoverageRun::from_range(21, 70, 10),
+                CoverageRun::from_range(71, 90, 100),
                 // 91..=100 uncovered (depth 0)
             ],
         }];
@@ -1786,29 +2579,17 @@ mod tests {
             CoverageIsland {
                 start: 100,
                 end: 199,
-                runs: vec![CoverageRun {
-                    start: 100,
-                    end: 199,
-                    depth: 15,
-                }],
+                runs: vec![CoverageRun::from_range(100, 199, 15)],
             },
             CoverageIsland {
                 start: 260,
                 end: 359,
-                runs: vec![CoverageRun {
-                    start: 260,
-                    end: 359,
-                    depth: 15,
-                }],
+                runs: vec![CoverageRun::from_range(260, 359, 15)],
             },
             CoverageIsland {
                 start: 420,
                 end: 519,
-                runs: vec![CoverageRun {
-                    start: 420,
-                    end: 519,
-                    depth: 15,
-                }],
+                runs: vec![CoverageRun::from_range(420, 519, 15)],
             },
         ];
         let junctions = vec![
@@ -1835,7 +2616,7 @@ mod tests {
             },
         ];
 
-        let assembled = assemble_locus_exons(&islands, junctions, 50, 3);
+        let assembled = assemble_locus_exons(&islands, &islands, junctions, 50, 3);
         assert_eq!(assembled.len(), 1);
         let (exons, used_j) = &assembled[0];
         assert_eq!(
@@ -1850,29 +2631,17 @@ mod tests {
             CoverageIsland {
                 start: 100,
                 end: 199,
-                runs: vec![CoverageRun {
-                    start: 100,
-                    end: 199,
-                    depth: 12,
-                }],
+                runs: vec![CoverageRun::from_range(100, 199, 12)],
             },
             CoverageIsland {
                 start: 260,
                 end: 271,
-                runs: vec![CoverageRun {
-                    start: 260,
-                    end: 271,
-                    depth: 12,
-                }],
+                runs: vec![CoverageRun::from_range(260, 271, 12)],
             },
             CoverageIsland {
                 start: 332,
                 end: 431,
-                runs: vec![CoverageRun {
-                    start: 332,
-                    end: 431,
-                    depth: 12,
-                }],
+                runs: vec![CoverageRun::from_range(332, 431, 12)],
             },
         ];
         let micro_junctions = vec![
@@ -1891,7 +2660,8 @@ mod tests {
                 support_count: 8,
             },
         ];
-        let micro_assembled = assemble_locus_exons(&micro_islands, micro_junctions, 50, 3);
+        let micro_assembled =
+            assemble_locus_exons(&micro_islands, &micro_islands, micro_junctions, 50, 3);
         assert_eq!(micro_assembled.len(), 1);
         assert_eq!(
             micro_assembled[0]
@@ -2012,5 +2782,103 @@ mod tests {
                 .unwrap();
         assert_eq!((rev_ext[0].start, rev_ext[0].end), (101, 340));
         assert_eq!((rs, re), (0, 240));
+    }
+
+    #[test]
+    fn test_bridge_intra_exon_dips_pe_and_intron_guard() {
+        use crate::types::GenomeSequence;
+
+        let mut seq = vec![b'C'; 1200];
+        // Canonical GT-AG intron at 861..=920 (donor=860, acceptor=921)
+        seq[860..862].copy_from_slice(b"GT");
+        seq[918..920].copy_from_slice(b"AG");
+        let mut genome = Genome::new();
+        genome.add_sequence(GenomeSequence {
+            id: "chr1".to_string(),
+            description: None,
+            sequence: seq,
+        });
+        let config = RefinementConfig::default();
+
+        // Case 1: 60 bp intra-exon dip (161..=220) bridged by 3 PE fragments -> MUST merge
+        // Case 2: 60 bp valley (461..=520) between two 100x genes with only 2x low cov -> MUST NOT merge
+        // Case 3: 60 bp canonical intron (861..=920) even with 3 PE fragments -> MUST NOT merge
+        let high = vec![
+            CoverageIsland {
+                start: 100,
+                end: 160,
+                runs: vec![CoverageRun::from_range(100, 160, 12)],
+            },
+            CoverageIsland {
+                start: 221,
+                end: 300,
+                runs: vec![CoverageRun::from_range(221, 300, 12)],
+            },
+            CoverageIsland {
+                start: 380,
+                end: 460,
+                runs: vec![CoverageRun::from_range(380, 460, 100)],
+            },
+            CoverageIsland {
+                start: 521,
+                end: 600,
+                runs: vec![CoverageRun::from_range(521, 600, 100)],
+            },
+            CoverageIsland {
+                start: 760,
+                end: 860,
+                runs: vec![CoverageRun::from_range(760, 860, 12)],
+            },
+            CoverageIsland {
+                start: 921,
+                end: 1020,
+                runs: vec![CoverageRun::from_range(921, 1020, 12)],
+            },
+        ];
+        let low = vec![CoverageIsland {
+            start: 380,
+            end: 600,
+            runs: vec![
+                CoverageRun::from_range(380, 460, 100),
+                CoverageRun::from_range(461, 520, 2),
+                CoverageRun::from_range(521, 600, 100),
+            ],
+        }];
+        let pe = vec![
+            CoverageIsland {
+                start: 150,
+                end: 230,
+                runs: vec![CoverageRun::from_range(150, 230, 3)],
+            },
+            CoverageIsland {
+                start: 850,
+                end: 930,
+                runs: vec![CoverageRun::from_range(850, 930, 3)],
+            },
+        ];
+        let raw_junctions = HashMap::from([((860, 921), 2)]);
+
+        let merged = bridge_intra_exon_dips(
+            high,
+            &raw_junctions,
+            &BridgeCtx {
+                low_islands: &low,
+                pe_islands: &pe,
+                channel_strand: Strand::Forward,
+                chromosome: "chr1",
+                config: &config,
+                genome: &genome,
+            },
+        );
+        assert_eq!(
+            merged.iter().map(|i| (i.start, i.end)).collect::<Vec<_>>(),
+            vec![
+                (100, 300),  // bridged via 3 PE fragments
+                (380, 460),  // valley too deep (2 < 0.15 * 100)
+                (521, 600),  // separate gene preserved
+                (760, 860),  // guarded by canonical GT-AG junction
+                (921, 1020), // separate exon preserved
+            ]
+        );
     }
 }

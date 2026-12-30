@@ -19,7 +19,7 @@ use crate::{
     bam2hints::Bam2HintsConverter,
     gff3::parse_gff3_file,
     hints_output::{utils::remove_redundant_hints, HintsWriter},
-    novel_genes::detect_novel_genes,
+    novel_genes::detect_novel_genes_from_fasta,
     output::{validate_gene_models, Gff3Writer},
     refinement::RefinementEngine,
     types::{AugustusHint, Bam2HintsConfig, LibraryType, RefinementConfig, StrandBias},
@@ -578,9 +578,9 @@ pub fn denovo_predict<'py>(
 
     let (novel_genes, final_lib) = py.allow_threads(
         || -> PyResult<(Vec<crate::types::GeneModel>, LibraryType)> {
-            let genome = crate::fasta::parse_fasta_file(&fasta_path).map_err(|e| {
+            let fasta_index = crate::fasta::FastaContigIndex::from_path(&fasta_path).map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
-                    "Failed to load genome: {:?}",
+                    "Failed to index genome: {:?}",
                     e
                 ))
             })?;
@@ -637,22 +637,22 @@ pub fn denovo_predict<'py>(
                         ))
                     })?;
                 pool.install(|| {
-                    detect_novel_genes(
+                    detect_novel_genes_from_fasta(
                         &rust_config,
                         &contig_mapping,
                         &existing_genes,
                         std::path::Path::new(&bam_path),
-                        &genome,
+                        &fasta_index,
                         effective_lib,
                     )
                 })
             } else {
-                detect_novel_genes(
+                detect_novel_genes_from_fasta(
                     &rust_config,
                     &contig_mapping,
                     &existing_genes,
                     std::path::Path::new(&bam_path),
-                    &genome,
+                    &fasta_index,
                     effective_lib,
                 )
             }

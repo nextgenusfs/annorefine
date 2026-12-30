@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use annorefine::{
     bam::{get_alignment_stats_with_gene_models, library_type_from_strand_bias},
-    fasta::{get_sequence_stats, parse_fasta_file},
+    fasta::FastaContigIndex,
     gff3::parse_gff3_file,
     logging::init_logger,
-    novel_genes::detect_novel_genes,
+    novel_genes::detect_novel_genes_from_fasta,
     output::{validate_gene_models, Gff3Writer},
     types::{AnnoRefineError, LibraryType, RefinementConfig},
 };
@@ -132,8 +132,8 @@ impl DenovoCommand {
             }
         }
 
-        let genome = parse_fasta_file(&self.fasta_file)?;
-        info!("Loaded genome: {}", get_sequence_stats(&genome));
+        let fasta_index = FastaContigIndex::from_path(&self.fasta_file)?;
+        info!("Loaded genome: {}", fasta_index.stats);
 
         let existing_genes = if let Some(gff3) = &self.gff3_file {
             let genes = parse_gff3_file(gff3)?;
@@ -185,12 +185,12 @@ impl DenovoCommand {
         };
 
         let contig_map = HashMap::new();
-        let novel_genes = detect_novel_genes(
+        let novel_genes = detect_novel_genes_from_fasta(
             &config,
             &contig_map,
             &existing_genes,
             &self.bam_file,
-            &genome,
+            &fasta_index,
             final_library_type,
         )?;
 

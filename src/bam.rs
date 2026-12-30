@@ -314,8 +314,9 @@ impl BamReader {
             ))
         })?;
 
-        for result in self.reader.records() {
-            let record = result.map_err(|e| {
+        let mut record = bam::Record::new();
+        while let Some(result) = self.reader.read(&mut record) {
+            result.map_err(|e| {
                 AnnoRefineError::BamParse(format!("Failed to read BAM record: {}", e))
             })?;
 
