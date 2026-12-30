@@ -54,6 +54,17 @@ pub enum Strand {
     Unknown,
 }
 
+impl Strand {
+    /// Return the opposite strand, leaving `Unknown` unchanged.
+    pub fn flip(self) -> Self {
+        match self {
+            Strand::Forward => Strand::Reverse,
+            Strand::Reverse => Strand::Forward,
+            Strand::Unknown => Strand::Unknown,
+        }
+    }
+}
+
 impl std::fmt::Display for Strand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -92,6 +103,12 @@ pub struct Genome {
     pub sequence_order: Vec<String>,
 }
 
+impl Default for Genome {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Genome {
     pub fn new() -> Self {
         Self {
@@ -110,6 +127,13 @@ impl Genome {
     }
 
     pub fn get_subsequence(&self, interval: &GenomicInterval) -> Result<Vec<u8>> {
+        if interval.start == 0 || interval.start > interval.end {
+            return Err(AnnoRefineError::FastaParse(format!(
+                "Invalid interval coordinates: {}:{}-{}",
+                interval.chromosome, interval.start, interval.end
+            )));
+        }
+
         let seq = self.get_sequence(&interval.chromosome).ok_or_else(|| {
             AnnoRefineError::FastaParse(format!("Chromosome not found: {}", interval.chromosome))
         })?;
@@ -128,15 +152,15 @@ impl Genome {
 
         // Reverse complement if on reverse strand
         if interval.strand == Strand::Reverse {
-            subseq = reverse_complement(&subseq);
+            subseq = reverse_complement_bytes(&subseq);
         }
 
         Ok(subseq)
     }
 }
 
-/// Reverse complement a DNA sequence
-fn reverse_complement(seq: &[u8]) -> Vec<u8> {
+/// Reverse complement a DNA byte slice (uppercasing standard bases).
+pub fn reverse_complement_bytes(seq: &[u8]) -> Vec<u8> {
     seq.iter()
         .rev()
         .map(|&base| match base.to_ascii_uppercase() {
@@ -145,7 +169,22 @@ fn reverse_complement(seq: &[u8]) -> Vec<u8> {
             b'G' => b'C',
             b'C' => b'G',
             b'N' => b'N',
-            _ => base,
+            other => other,
+        })
+        .collect()
+}
+
+/// Reverse complement a DNA string slice (uppercasing standard bases).
+pub fn reverse_complement_str(seq: &str) -> String {
+    seq.bytes()
+        .rev()
+        .map(|base| match base.to_ascii_uppercase() {
+            b'A' => 'T',
+            b'T' => 'A',
+            b'G' => 'C',
+            b'C' => 'G',
+            b'N' => 'N',
+            other => other as char,
         })
         .collect()
 }
@@ -213,6 +252,13 @@ impl Gff3Feature {
 
     pub fn get_parent(&self) -> Option<&str> {
         self.attributes.get("Parent")?.first().map(|s| s.as_str())
+    }
+
+    pub fn get_parents(&self) -> &[String] {
+        self.attributes
+            .get("Parent")
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn get_name(&self) -> Option<&str> {
@@ -503,15 +549,22 @@ pub enum HintType {
     ASS,
 }
 
+impl HintType {
+    /// Return the GFF3 feature name without allocating.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HintType::Intron => "intron",
+            HintType::Exon => "exon",
+            HintType::Exonpart => "exonpart",
+            HintType::DSS => "dss",
+            HintType::ASS => "ass",
+        }
+    }
+}
+
 impl std::fmt::Display for HintType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            HintType::Intron => write!(f, "intron"),
-            HintType::Exon => write!(f, "exon"),
-            HintType::Exonpart => write!(f, "exonpart"),
-            HintType::DSS => write!(f, "dss"),
-            HintType::ASS => write!(f, "ass"),
-        }
+        write!(f, "{}", self.as_str())
     }
 }
 
@@ -574,6 +627,12 @@ impl AugustusHint {
             priority,
             multiplicity,
         }
+    }
+
+    /// Return this hint with the configured score value.
+    pub fn with_score(mut self, score: f64) -> Self {
+        self.score = score;
+        self
     }
 
     /// Format as GFF3 line for Augustus

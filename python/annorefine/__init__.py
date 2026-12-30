@@ -179,7 +179,7 @@ def bam2hints(
     no_multiplicity: bool = False,
     remove_redundant: bool = False,
     max_coverage: int = 0,
-    splice_sites_on: bool = False,
+    splice_sites_on: bool = None,
     truncated_splice_sites: bool = False,
     score: float = 0.0,
     max_gene_len: int = 400000,
@@ -212,7 +212,7 @@ def bam2hints(
         no_multiplicity: Do not summarize multiple identical intron hints (default: False)
         remove_redundant: Only keep the strongest hint for a region (default: False)
         max_coverage: Maximum number of hints at a given position, 0=unlimited (default: 0)
-        splice_sites_on: Include splice site (dss, ass) hints (default: False)
+        splice_sites_on: Include splice site (dss, ass) hints (default: None -> True when introns_only=False)
         truncated_splice_sites: Include splice sites from truncated alignments (default: False)
         score: Score value to fill in score column (default: 0.0)
         max_gene_len: Alignments spanning more than this are ignored (default: 400000)
@@ -253,9 +253,11 @@ def bam2hints(
         ...     region=("chr1", 1000, 50000)
         ... )
     """
-    # Match CLI behavior: enable splice sites by default when not introns-only
-    # unless explicitly disabled
-    effective_splice_sites_on = splice_sites_on or not introns_only
+    # Match CLI/funannotate2 default: enable splice sites when not introns_only,
+    # while honoring an explicit splice_sites_on=False.
+    effective_splice_sites_on = (
+        (not introns_only) if splice_sites_on is None else splice_sites_on
+    )
 
     config = Bam2HintsConfig(
         library_type=library_type,

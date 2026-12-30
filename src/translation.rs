@@ -2,115 +2,72 @@
 
 use crate::types::{Genome, Result, Strand, Transcript};
 use log::{debug, warn};
-use std::collections::HashMap;
 
 /// Standard genetic code table (NCBI table 1)
-pub struct GeneticCode {
-    codon_table: HashMap<String, char>,
-    start_codons: Vec<String>,
-    stop_codons: Vec<String>,
-}
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GeneticCode;
 
 impl GeneticCode {
     /// Create the standard genetic code (NCBI table 1)
     pub fn standard() -> Self {
-        let mut codon_table = HashMap::new();
+        Self
+    }
 
-        // Standard genetic code (table 1)
-        let codons = [
-            ("TTT", 'F'),
-            ("TTC", 'F'),
-            ("TTA", 'L'),
-            ("TTG", 'L'),
-            ("TCT", 'S'),
-            ("TCC", 'S'),
-            ("TCA", 'S'),
-            ("TCG", 'S'),
-            ("TAT", 'Y'),
-            ("TAC", 'Y'),
-            ("TAA", '*'),
-            ("TAG", '*'),
-            ("TGT", 'C'),
-            ("TGC", 'C'),
-            ("TGA", '*'),
-            ("TGG", 'W'),
-            ("CTT", 'L'),
-            ("CTC", 'L'),
-            ("CTA", 'L'),
-            ("CTG", 'L'),
-            ("CCT", 'P'),
-            ("CCC", 'P'),
-            ("CCA", 'P'),
-            ("CCG", 'P'),
-            ("CAT", 'H'),
-            ("CAC", 'H'),
-            ("CAA", 'Q'),
-            ("CAG", 'Q'),
-            ("CGT", 'R'),
-            ("CGC", 'R'),
-            ("CGA", 'R'),
-            ("CGG", 'R'),
-            ("ATT", 'I'),
-            ("ATC", 'I'),
-            ("ATA", 'I'),
-            ("ATG", 'M'),
-            ("ACT", 'T'),
-            ("ACC", 'T'),
-            ("ACA", 'T'),
-            ("ACG", 'T'),
-            ("AAT", 'N'),
-            ("AAC", 'N'),
-            ("AAA", 'K'),
-            ("AAG", 'K'),
-            ("AGT", 'S'),
-            ("AGC", 'S'),
-            ("AGA", 'R'),
-            ("AGG", 'R'),
-            ("GTT", 'V'),
-            ("GTC", 'V'),
-            ("GTA", 'V'),
-            ("GTG", 'V'),
-            ("GCT", 'A'),
-            ("GCC", 'A'),
-            ("GCA", 'A'),
-            ("GCG", 'A'),
-            ("GAT", 'D'),
-            ("GAC", 'D'),
-            ("GAA", 'E'),
-            ("GAG", 'E'),
-            ("GGT", 'G'),
-            ("GGC", 'G'),
-            ("GGA", 'G'),
-            ("GGG", 'G'),
+    /// Translate a 3-byte DNA codon (case-insensitive) with zero allocations.
+    pub fn translate_codon_bytes(&self, codon: [u8; 3]) -> Option<char> {
+        let upper = [
+            codon[0].to_ascii_uppercase(),
+            codon[1].to_ascii_uppercase(),
+            codon[2].to_ascii_uppercase(),
         ];
-
-        for (codon, aa) in codons.iter() {
-            codon_table.insert(codon.to_string(), *aa);
-        }
-
-        let start_codons = vec!["ATG".to_string()];
-        let stop_codons = vec!["TAA".to_string(), "TAG".to_string(), "TGA".to_string()];
-
-        Self {
-            codon_table,
-            start_codons,
-            stop_codons,
+        match &upper {
+            b"TTT" | b"TTC" => Some('F'),
+            b"TTA" | b"TTG" | b"CTT" | b"CTC" | b"CTA" | b"CTG" => Some('L'),
+            b"TCT" | b"TCC" | b"TCA" | b"TCG" | b"AGT" | b"AGC" => Some('S'),
+            b"TAT" | b"TAC" => Some('Y'),
+            b"TAA" | b"TAG" | b"TGA" => Some('*'),
+            b"TGT" | b"TGC" => Some('C'),
+            b"TGG" => Some('W'),
+            b"CCT" | b"CCC" | b"CCA" | b"CCG" => Some('P'),
+            b"CAT" | b"CAC" => Some('H'),
+            b"CAA" | b"CAG" => Some('Q'),
+            b"CGT" | b"CGC" | b"CGA" | b"CGG" | b"AGA" | b"AGG" => Some('R'),
+            b"ATT" | b"ATC" | b"ATA" => Some('I'),
+            b"ATG" => Some('M'),
+            b"ACT" | b"ACC" | b"ACA" | b"ACG" => Some('T'),
+            b"AAT" | b"AAC" => Some('N'),
+            b"AAA" | b"AAG" => Some('K'),
+            b"GTT" | b"GTC" | b"GTA" | b"GTG" => Some('V'),
+            b"GCT" | b"GCC" | b"GCA" | b"GCG" => Some('A'),
+            b"GAT" | b"GAC" => Some('D'),
+            b"GAA" | b"GAG" => Some('E'),
+            b"GGT" | b"GGC" | b"GGA" | b"GGG" => Some('G'),
+            _ => None,
         }
     }
 
     /// Translate a codon to amino acid
     pub fn translate_codon(&self, codon: &str) -> Option<char> {
-        self.codon_table.get(&codon.to_uppercase()).copied()
+        let bytes = codon.as_bytes();
+        if bytes.len() != 3 {
+            return None;
+        }
+        self.translate_codon_bytes([bytes[0], bytes[1], bytes[2]])
     }
 
     /// Check if codon is a start codon
     pub fn is_start_codon(&self, codon: &str) -> bool {
-        self.start_codons.contains(&codon.to_uppercase())
+        let bytes = codon.as_bytes();
+        bytes.len() == 3 && bytes.eq_ignore_ascii_case(b"ATG")
     }
 
     /// Check if codon is a stop codon
     pub fn is_stop_codon(&self, codon: &str) -> bool {
-        self.stop_codons.contains(&codon.to_uppercase())
+        let bytes = codon.as_bytes();
+        bytes.len() == 3
+            && (bytes.eq_ignore_ascii_case(b"TAA")
+                || bytes.eq_ignore_ascii_case(b"TAG")
+                || bytes.eq_ignore_ascii_case(b"TGA"))
     }
 }
 
@@ -153,7 +110,7 @@ pub fn validate_cds(
     validate_cds_sequence(&cds_sequence, genetic_code)
 }
 
-/// Extract the complete CDS sequence from transcript
+/// Extract the complete CDS sequence from transcript in 5' -> 3' transcription order
 fn extract_cds_sequence(
     transcript: &Transcript,
     genome: &Genome,
@@ -162,12 +119,16 @@ fn extract_cds_sequence(
 ) -> Result<Vec<u8>> {
     let mut cds_sequence = Vec::new();
 
-    // Sort CDS regions by position
+    // Sort CDS regions in 5' -> 3' transcription order
     let mut sorted_cds = transcript.cds_regions.clone();
-    sorted_cds.sort_by_key(|cds| cds.start);
+    if strand == Strand::Reverse {
+        sorted_cds.sort_by_key(|a| std::cmp::Reverse(a.start));
+    } else {
+        sorted_cds.sort_by_key(|cds| cds.start);
+    }
 
     for cds_region in &sorted_cds {
-        // Get the genomic sequence for this CDS region
+        // Get the genomic sequence for this CDS region (reverse-complemented if `-`)
         let region_seq = genome.get_subsequence(&crate::types::GenomicInterval {
             chromosome: chromosome.to_string(),
             start: cds_region.start,
@@ -176,6 +137,14 @@ fn extract_cds_sequence(
         })?;
 
         cds_sequence.extend_from_slice(&region_seq);
+    }
+
+    // Respect leading phase on partial CDS models
+    if let Some(first_phase) = sorted_cds.first().and_then(|c| c.phase) {
+        let skip = first_phase as usize;
+        if skip > 0 && skip < cds_sequence.len() {
+            cds_sequence.drain(..skip);
+        }
     }
 
     Ok(cds_sequence)
@@ -197,7 +166,7 @@ fn validate_cds_sequence(
     };
 
     // Check if sequence length is multiple of 3
-    if cds_sequence.len() % 3 != 0 {
+    if !cds_sequence.len().is_multiple_of(3) {
         result.is_valid = false;
         result.frame_preserved = false;
         result.issues.push(format!(

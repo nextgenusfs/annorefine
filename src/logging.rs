@@ -72,9 +72,6 @@ impl log::Log for AnnoRefineLogger {
             message
         );
 
-        // Plain message for file logging
-        let plain_message = format!("[{} {} {}] {}", timestamp, level, target, message);
-
         // Log to console based on level (with colors)
         match level {
             Level::Error => eprintln!("{}", colored_message),
@@ -103,7 +100,7 @@ impl log::Log for AnnoRefineLogger {
         // Log to file if available (all levels, no colors)
         if let Some(ref file_writer) = self.file_writer {
             if let Ok(mut writer) = file_writer.lock() {
-                let _ = writeln!(writer, "{}", plain_message);
+                let _ = writeln!(writer, "[{} {} {}] {}", timestamp, level, target, message);
                 let _ = writer.flush();
             }
         }
@@ -195,6 +192,7 @@ pub fn log_utr_extension(
 }
 
 /// Log splice junction refinements
+#[allow(clippy::too_many_arguments)]
 pub fn log_splice_junction_refinement(
     gene_id: &str,
     transcript_id: &str,

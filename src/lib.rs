@@ -58,7 +58,14 @@ mod tests {
         // Test that version info is available
         let version = env!("CARGO_PKG_VERSION");
         assert!(!version.is_empty());
-        // Version should be in CalVer format (YYYY.MM.*)
-        assert!(version.contains("202") && (version.contains("2025") || version.contains("2026")));
+        // Version should be in CalVer format (YYYY.M.D)
+        let parts: Vec<&str> = version.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let year: u32 = parts[0].parse().expect("valid year");
+        let month: u32 = parts[1].parse().expect("valid month");
+        let day: u32 = parts[2].parse().expect("valid day");
+        assert!(year >= 2025);
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
     }
 }

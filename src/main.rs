@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use log::info;
 
 mod commands;
 
@@ -29,13 +28,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     match args.command {
-        Commands::Utrs(cmd) => {
-            info!("Starting UTR extension and refinement");
-            cmd.run()
-        }
-        Commands::Bam2hints(cmd) => {
-            info!("Starting BAM to hints conversion");
-            cmd.run()
-        }
+        Commands::Utrs(cmd) => cmd.run(),
+        Commands::Bam2hints(cmd) => cmd.run(),
     }
 }

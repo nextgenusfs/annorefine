@@ -1,12 +1,90 @@
 //! BAM file reading and RNA-seq alignment processing
 
 use crate::types::{
-    AnnoRefineError, GenomicInterval, Result, RnaSeqAlignment, SpliceJunction, Strand, StrandBias,
+    AnnoRefineError, GenomicInterval, LibraryType, Result, RnaSeqAlignment, SpliceJunction, Strand,
+    StrandBias,
 };
 use log::debug;
 use rust_htslib::{bam, bam::Read};
 use std::collections::HashMap;
 use std::path::Path;
+
+/// Return true if a BAM record is a valid primary alignment for downstream analysis.
+#[inline]
+pub fn is_valid_primary_record(record: &bam::Record) -> bool {
+    !record.is_unmapped()
+        && !record.is_secondary()
+        && !record.is_supplementary()
+        && !record.is_duplicate()
+        && !record.is_quality_check_failed()
+}
+
+/// Infer the biological transcript strand for an alignment under the given library protocol.
+#[inline]
+pub fn inferred_transcript_strand(
+    read_strand: Strand,
+    is_paired: bool,
+    is_first_in_pair: bool,
+    library_type: LibraryType,
+) -> Strand {
+    match library_type {
+        LibraryType::Auto | LibraryType::SingleUnstranded | LibraryType::PairedUnstranded => {
+            Strand::Unknown
+        }
+        LibraryType::SingleForward => read_strand,
+        LibraryType::SingleReverse => read_strand.flip(),
+        LibraryType::PairedFR => {
+            if is_paired && !is_first_in_pair {
+                read_strand.flip()
+            } else {
+                read_strand
+            }
+        }
+        LibraryType::PairedRF => {
+            if is_paired && !is_first_in_pair {
+                read_strand
+            } else {
+                read_strand.flip()
+            }
+        }
+    }
+}
+
+/// Map a detected `StrandBias` to the corresponding paired-end `LibraryType`.
+#[inline]
+pub fn library_type_from_strand_bias(strand_bias: StrandBias) -> LibraryType {
+    match strand_bias {
+        StrandBias::ForwardStranded => LibraryType::PairedFR,
+        StrandBias::ReverseStranded => LibraryType::PairedRF,
+        StrandBias::Unstranded => LibraryType::PairedUnstranded,
+    }
+}
+
+/// Map a `LibraryType` to its corresponding `StrandBias`.
+#[inline]
+pub fn strand_bias_from_library_type(library_type: LibraryType) -> StrandBias {
+    match library_type {
+        LibraryType::SingleForward | LibraryType::PairedFR => StrandBias::ForwardStranded,
+        LibraryType::SingleReverse | LibraryType::PairedRF => StrandBias::ReverseStranded,
+        LibraryType::Auto | LibraryType::SingleUnstranded | LibraryType::PairedUnstranded => {
+            StrandBias::Unstranded
+        }
+    }
+}
+
+/// Extract the `NH` auxiliary tag (number of reported hits) if present.
+#[inline]
+pub fn extract_num_hits(record: &bam::Record) -> Option<u32> {
+    record.aux(b"NH").ok().and_then(|aux| match aux {
+        rust_htslib::bam::record::Aux::U8(v) => Some(v as u32),
+        rust_htslib::bam::record::Aux::U16(v) => Some(v as u32),
+        rust_htslib::bam::record::Aux::U32(v) => Some(v),
+        rust_htslib::bam::record::Aux::I8(v) if v >= 0 => Some(v as u32),
+        rust_htslib::bam::record::Aux::I16(v) if v >= 0 => Some(v as u32),
+        rust_htslib::bam::record::Aux::I32(v) if v >= 0 => Some(v as u32),
+        _ => None,
+    })
+}
 
 /// BAM reader for processing RNA-seq alignments
 pub struct BamReader {
@@ -43,14 +121,14 @@ impl BamReader {
         &mut self,
         region: &GenomicInterval,
     ) -> Result<Vec<RnaSeqAlignment>> {
-        self.get_alignments_in_region_with_library_type(region, crate::types::LibraryType::Auto)
+        self.get_alignments_in_region_with_library_type(region, LibraryType::Auto)
     }
 
     /// Get alignments in a genomic region with library type filtering
     pub fn get_alignments_in_region_with_library_type(
         &mut self,
         region: &GenomicInterval,
-        library_type: crate::types::LibraryType,
+        library_type: LibraryType,
     ) -> Result<Vec<RnaSeqAlignment>> {
         let tid = self.get_target_id(&region.chromosome)?;
 
@@ -72,13 +150,7 @@ impl BamReader {
                 AnnoRefineError::BamParse(format!("Failed to read BAM record: {}", e))
             })?;
 
-            // Skip unmapped reads
-            if record.is_unmapped() {
-                continue;
-            }
-
-            // Skip secondary alignments and duplicates
-            if record.is_secondary() || record.is_duplicate() {
+            if !is_valid_primary_record(&record) {
                 continue;
             }
 
@@ -107,81 +179,136 @@ impl BamReader {
         Ok(filtered_alignments)
     }
 
+    /// Fetch both unique splice junctions and exonic coverage (excluding `N`/`D` gaps) in one BAM pass.
+    pub fn get_evidence_in_region_with_library_type(
+        &mut self,
+        region: &GenomicInterval,
+        library_type: LibraryType,
+    ) -> Result<(Vec<SpliceJunction>, Vec<u32>)> {
+        if region.start == 0 || region.start > region.end {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let tid = self.get_target_id(&region.chromosome)?;
+        let fetch_start = region.start.saturating_sub(1);
+        let fetch_end = region.end;
+
+        self.reader
+            .fetch((tid, fetch_start, fetch_end))
+            .map_err(|e| {
+                AnnoRefineError::BamParse(format!(
+                    "Failed to fetch region {}:{}-{}: {}",
+                    region.chromosome, region.start, region.end, e
+                ))
+            })?;
+
+        let region_length = (region.end - region.start + 1) as usize;
+        let mut coverage = vec![0u32; region_length];
+        let mut junction_counts: HashMap<(u64, u64, Strand), u32> = HashMap::new();
+
+        for result in self.reader.records() {
+            let record = result.map_err(|e| {
+                AnnoRefineError::BamParse(format!("Failed to read BAM record: {}", e))
+            })?;
+
+            if !is_valid_primary_record(&record) {
+                continue;
+            }
+
+            let read_strand = if record.is_reverse() {
+                Strand::Reverse
+            } else {
+                Strand::Forward
+            };
+            let is_paired = record.is_paired();
+            let is_first_in_pair = record.is_first_in_template();
+            let tx_strand =
+                inferred_transcript_strand(read_strand, is_paired, is_first_in_pair, library_type);
+
+            if !strand_matches_gene(tx_strand, region.strand, library_type) {
+                continue;
+            }
+
+            let start = record.pos() as u64 + 1; // 1-based
+            if let Some(cigar_view) = record.cigar_cached() {
+                accumulate_evidence_from_cigar(
+                    cigar_view.iter(),
+                    start,
+                    region.start,
+                    region.end,
+                    tx_strand,
+                    &mut coverage,
+                    &mut junction_counts,
+                );
+            } else {
+                let cigar_owned = record.cigar();
+                accumulate_evidence_from_cigar(
+                    cigar_owned.iter(),
+                    start,
+                    region.start,
+                    region.end,
+                    tx_strand,
+                    &mut coverage,
+                    &mut junction_counts,
+                );
+            }
+        }
+
+        let mut junctions: Vec<SpliceJunction> = junction_counts
+            .into_iter()
+            .map(
+                |((donor_pos, acceptor_pos, strand), count)| SpliceJunction {
+                    chromosome: region.chromosome.clone(),
+                    donor_pos,
+                    acceptor_pos,
+                    strand,
+                    support_count: count,
+                },
+            )
+            .collect();
+        junctions.sort_by_key(|j| (j.donor_pos, j.acceptor_pos, j.strand));
+
+        debug!(
+            "Found {} unique splice junctions in region {}:{}-{}",
+            junctions.len(),
+            region.chromosome,
+            region.start,
+            region.end
+        );
+
+        Ok((junctions, coverage))
+    }
+
     /// Get splice junctions from alignments in a region
     pub fn get_splice_junctions_in_region(
         &mut self,
         region: &GenomicInterval,
     ) -> Result<Vec<SpliceJunction>> {
-        self.get_splice_junctions_in_region_with_library_type(
-            region,
-            crate::types::LibraryType::Auto,
-        )
+        self.get_splice_junctions_in_region_with_library_type(region, LibraryType::Auto)
     }
 
     /// Get splice junctions from alignments in a region with library type filtering
     pub fn get_splice_junctions_in_region_with_library_type(
         &mut self,
         region: &GenomicInterval,
-        library_type: crate::types::LibraryType,
+        library_type: LibraryType,
     ) -> Result<Vec<SpliceJunction>> {
-        let alignments = self.get_alignments_in_region_with_library_type(region, library_type)?;
-        let mut junction_counts: HashMap<(u64, u64, Strand), u32> = HashMap::new();
-
-        for alignment in alignments {
-            for junction in alignment.splice_junctions {
-                let key = (junction.donor_pos, junction.acceptor_pos, junction.strand);
-                *junction_counts.entry(key).or_insert(0) += 1;
-            }
-        }
-
-        let mut junctions = Vec::new();
-        for ((donor_pos, acceptor_pos, strand), count) in junction_counts {
-            junctions.push(SpliceJunction {
-                chromosome: region.chromosome.clone(),
-                donor_pos,
-                acceptor_pos,
-                strand, // Use the actual strand from the alignment
-                support_count: count,
-            });
-        }
-
-        // Sort by position
-        junctions.sort_by_key(|j| j.donor_pos);
-
-        debug!(
-            "Found {} unique splice junctions in region",
-            junctions.len()
-        );
+        let (junctions, _) = self.get_evidence_in_region_with_library_type(region, library_type)?;
         Ok(junctions)
     }
 
     /// Get coverage depth at each position in a region
     pub fn get_coverage_in_region(&mut self, region: &GenomicInterval) -> Result<Vec<u32>> {
-        self.get_coverage_in_region_with_library_type(region, crate::types::LibraryType::Auto)
+        self.get_coverage_in_region_with_library_type(region, LibraryType::Auto)
     }
 
-    /// Get coverage array for a genomic region with library type filtering
+    /// Get exonic coverage array for a genomic region with library type filtering (excludes `N`/`D` gaps)
     pub fn get_coverage_in_region_with_library_type(
         &mut self,
         region: &GenomicInterval,
-        library_type: crate::types::LibraryType,
+        library_type: LibraryType,
     ) -> Result<Vec<u32>> {
-        let alignments = self.get_alignments_in_region_with_library_type(region, library_type)?;
-        let region_length = (region.end - region.start + 1) as usize;
-        let mut coverage = vec![0u32; region_length];
-
-        for alignment in alignments {
-            let align_start = alignment.start.max(region.start);
-            let align_end = alignment.end.min(region.end);
-
-            for pos in align_start..=align_end {
-                let idx = (pos - region.start) as usize;
-                if idx < coverage.len() {
-                    coverage[idx] = coverage[idx].saturating_add(1);
-                }
-            }
-        }
-
+        let (_, coverage) = self.get_evidence_in_region_with_library_type(region, library_type)?;
         Ok(coverage)
     }
 
@@ -193,21 +320,130 @@ impl BamReader {
     /// Get chromosome length from BAM header
     pub fn get_chromosome_length(&self, chromosome: &str) -> Result<u64> {
         let tid = self.get_target_id(chromosome)?;
-        Ok(self.header.target_len(tid).unwrap_or(0) as u64)
+        Ok(self.header.target_len(tid).unwrap_or(0))
     }
 
     fn get_target_id(&self, chromosome: &str) -> Result<u32> {
-        for (tid, target) in self.header.target_names().iter().enumerate() {
-            if *target == chromosome.as_bytes() {
-                return Ok(tid as u32);
-            }
-        }
-
-        Err(AnnoRefineError::BamParse(format!(
-            "Chromosome '{}' not found in BAM header",
-            chromosome
-        )))
+        self.header.tid(chromosome.as_bytes()).ok_or_else(|| {
+            AnnoRefineError::BamParse(format!(
+                "Chromosome '{}' not found in BAM header",
+                chromosome
+            ))
+        })
     }
+}
+
+#[inline]
+fn strand_matches_gene(tx_strand: Strand, gene_strand: Strand, library_type: LibraryType) -> bool {
+    if library_type == LibraryType::Auto
+        || gene_strand == Strand::Unknown
+        || tx_strand == Strand::Unknown
+    {
+        true
+    } else {
+        tx_strand == gene_strand
+    }
+}
+
+fn accumulate_evidence_from_cigar<'a>(
+    ops: impl Iterator<Item = &'a bam::record::Cigar>,
+    alignment_start: u64,
+    region_start: u64,
+    region_end: u64,
+    tx_strand: Strand,
+    coverage: &mut [u32],
+    junction_counts: &mut HashMap<(u64, u64, Strand), u32>,
+) {
+    let mut current_pos = alignment_start;
+
+    for operation in ops {
+        match operation {
+            bam::record::Cigar::Match(len)
+            | bam::record::Cigar::Equal(len)
+            | bam::record::Cigar::Diff(len) => {
+                let len = *len as u64;
+                if len > 0 {
+                    let block_start = current_pos;
+                    let block_end = current_pos + len - 1;
+                    let cov_start = block_start.max(region_start);
+                    let cov_end = block_end.min(region_end);
+                    if cov_start <= cov_end {
+                        let start_idx = (cov_start - region_start) as usize;
+                        let end_idx = (cov_end - region_start) as usize;
+                        let end_bound = (end_idx + 1).min(coverage.len());
+                        for depth in &mut coverage[start_idx..end_bound] {
+                            *depth = depth.saturating_add(1);
+                        }
+                    }
+                    current_pos += len;
+                }
+            }
+            bam::record::Cigar::RefSkip(len) => {
+                let len = *len as u64;
+                if len > 0 && current_pos > 1 {
+                    let donor_pos = current_pos - 1;
+                    let acceptor_pos = current_pos + len;
+                    *junction_counts
+                        .entry((donor_pos, acceptor_pos, tx_strand))
+                        .or_insert(0) += 1;
+                }
+                current_pos += len;
+            }
+            bam::record::Cigar::Del(len) => {
+                current_pos += *len as u64;
+            }
+            bam::record::Cigar::Ins(_)
+            | bam::record::Cigar::SoftClip(_)
+            | bam::record::Cigar::HardClip(_)
+            | bam::record::Cigar::Pad(_) => {}
+        }
+    }
+}
+
+/// Extract splice junctions from a CIGAR iterator.
+fn extract_splice_junctions_from_cigar<'a>(
+    ops: impl Iterator<Item = &'a bam::record::Cigar>,
+    alignment_start: u64,
+    chromosome: &str,
+    strand: Strand,
+) -> Vec<SpliceJunction> {
+    let mut junctions = Vec::new();
+    let mut current_pos = alignment_start;
+
+    for operation in ops {
+        match operation {
+            bam::record::Cigar::Match(len)
+            | bam::record::Cigar::Equal(len)
+            | bam::record::Cigar::Diff(len) => {
+                current_pos += *len as u64;
+            }
+            bam::record::Cigar::RefSkip(len) => {
+                let len = *len as u64;
+                if len > 0 {
+                    let donor_pos = current_pos.saturating_sub(1);
+                    current_pos += len;
+                    let acceptor_pos = current_pos;
+
+                    junctions.push(SpliceJunction {
+                        chromosome: chromosome.to_string(),
+                        donor_pos,
+                        acceptor_pos,
+                        strand,
+                        support_count: 1,
+                    });
+                }
+            }
+            bam::record::Cigar::Del(len) => {
+                current_pos += *len as u64;
+            }
+            bam::record::Cigar::Ins(_)
+            | bam::record::Cigar::SoftClip(_)
+            | bam::record::Cigar::HardClip(_)
+            | bam::record::Cigar::Pad(_) => {}
+        }
+    }
+
+    junctions
 }
 
 /// Parse a BAM record into an RnaSeqAlignment
@@ -222,60 +458,29 @@ pub fn parse_bam_record(record: &bam::Record, header: &bam::HeaderView) -> Resul
     };
 
     let start = record.pos() as u64 + 1; // Convert to 1-based
-
-    // Get CIGAR string - try cached first, then get directly
-    let (end, cigar_string, splice_junctions) = if let Some(cigar_view) = record.cigar_cached() {
-        let end = cigar_view.end_pos() as u64;
-        let cigar_string = format!("{}", cigar_view);
-        let splice_junctions = extract_splice_junctions_from_cigar_view(
-            cigar_view,
-            start,
-            &chromosome,
-            if record.is_reverse() {
-                Strand::Reverse
-            } else {
-                Strand::Forward
-            },
-        );
-        (end, cigar_string, splice_junctions)
-    } else {
-        // Get CIGAR directly if not cached
-        let cigar_owned = record.cigar();
-        let end = cigar_owned.end_pos() as u64;
-        let cigar_string = format!("{}", cigar_owned);
-        let splice_junctions = extract_splice_junctions_from_cigar_owned(
-            &cigar_owned,
-            start,
-            &chromosome,
-            if record.is_reverse() {
-                Strand::Reverse
-            } else {
-                Strand::Forward
-            },
-        );
-        (end, cigar_string, splice_junctions)
-    };
-
     let strand = if record.is_reverse() {
         Strand::Reverse
     } else {
         Strand::Forward
     };
 
+    let (end, cigar_string, splice_junctions) = if let Some(cigar_view) = record.cigar_cached() {
+        let end = cigar_view.end_pos() as u64;
+        let cigar_string = format!("{}", cigar_view);
+        let splice_junctions =
+            extract_splice_junctions_from_cigar(cigar_view.iter(), start, &chromosome, strand);
+        (end, cigar_string, splice_junctions)
+    } else {
+        let cigar_owned = record.cigar();
+        let end = cigar_owned.end_pos() as u64;
+        let cigar_string = format!("{}", cigar_owned);
+        let splice_junctions =
+            extract_splice_junctions_from_cigar(cigar_owned.iter(), start, &chromosome, strand);
+        (end, cigar_string, splice_junctions)
+    };
+
     let mapping_quality = record.mapq();
-
-    // Extract NH tag (number of reported alignments) if present
-    let num_hits = record.aux(b"NH").ok().and_then(|aux| match aux {
-        rust_htslib::bam::record::Aux::U8(v) => Some(v as u32),
-        rust_htslib::bam::record::Aux::U16(v) => Some(v as u32),
-        rust_htslib::bam::record::Aux::U32(v) => Some(v),
-        rust_htslib::bam::record::Aux::I8(v) => Some(v as u32),
-        rust_htslib::bam::record::Aux::I16(v) => Some(v as u32),
-        rust_htslib::bam::record::Aux::I32(v) => Some(v as u32),
-        _ => None,
-    });
-
-    // Extract paired-end information from BAM flags
+    let num_hits = extract_num_hits(record);
     let is_paired = record.is_paired();
     let is_first_in_pair = record.is_first_in_template();
 
@@ -294,98 +499,6 @@ pub fn parse_bam_record(record: &bam::Record, header: &bam::HeaderView) -> Resul
     })
 }
 
-/// Extract splice junctions from cached CIGAR string
-fn extract_splice_junctions_from_cigar_view(
-    cigar: &bam::record::CigarStringView,
-    alignment_start: u64,
-    chromosome: &str,
-    strand: Strand,
-) -> Vec<SpliceJunction> {
-    let mut junctions = Vec::new();
-    let mut current_pos = alignment_start;
-
-    for operation in cigar.iter() {
-        match operation {
-            bam::record::Cigar::Match(len)
-            | bam::record::Cigar::Equal(len)
-            | bam::record::Cigar::Diff(len) => {
-                current_pos += *len as u64;
-            }
-            bam::record::Cigar::RefSkip(len) => {
-                // This is an intron (splice junction)
-                let donor_pos = current_pos - 1; // Last position of upstream exon
-                current_pos += *len as u64;
-                let acceptor_pos = current_pos; // First position of downstream exon
-
-                junctions.push(SpliceJunction {
-                    chromosome: chromosome.to_string(),
-                    donor_pos,
-                    acceptor_pos,
-                    strand,
-                    support_count: 1, // Will be aggregated later
-                });
-            }
-            bam::record::Cigar::Del(len) => {
-                current_pos += *len as u64;
-            }
-            bam::record::Cigar::Ins(_)
-            | bam::record::Cigar::SoftClip(_)
-            | bam::record::Cigar::HardClip(_)
-            | bam::record::Cigar::Pad(_) => {
-                // These don't advance the reference position
-            }
-        }
-    }
-
-    junctions
-}
-
-/// Extract splice junctions from owned CIGAR string
-fn extract_splice_junctions_from_cigar_owned(
-    cigar: &bam::record::CigarString,
-    alignment_start: u64,
-    chromosome: &str,
-    strand: Strand,
-) -> Vec<SpliceJunction> {
-    let mut junctions = Vec::new();
-    let mut current_pos = alignment_start;
-
-    for operation in cigar.iter() {
-        match operation {
-            bam::record::Cigar::Match(len)
-            | bam::record::Cigar::Equal(len)
-            | bam::record::Cigar::Diff(len) => {
-                current_pos += *len as u64;
-            }
-            bam::record::Cigar::RefSkip(len) => {
-                // This is an intron (splice junction)
-                let donor_pos = current_pos - 1; // Last position of upstream exon
-                current_pos += *len as u64;
-                let acceptor_pos = current_pos; // First position of downstream exon
-
-                junctions.push(SpliceJunction {
-                    chromosome: chromosome.to_string(),
-                    donor_pos,
-                    acceptor_pos,
-                    strand,
-                    support_count: 1, // Will be aggregated later
-                });
-            }
-            bam::record::Cigar::Del(len) => {
-                current_pos += *len as u64;
-            }
-            bam::record::Cigar::Ins(_)
-            | bam::record::Cigar::SoftClip(_)
-            | bam::record::Cigar::HardClip(_)
-            | bam::record::Cigar::Pad(_) => {
-                // These don't advance the reference position
-            }
-        }
-    }
-
-    junctions
-}
-
 /// Calculate alignment statistics for a BAM file with strand detection
 pub fn get_alignment_stats<P: AsRef<Path>>(bam_path: P) -> Result<AlignmentStats> {
     get_alignment_stats_with_config(bam_path, 0.65, 10000)
@@ -393,7 +506,14 @@ pub fn get_alignment_stats<P: AsRef<Path>>(bam_path: P) -> Result<AlignmentStats
 
 /// Get basic alignment statistics without strand detection
 pub fn get_basic_alignment_stats<P: AsRef<Path>>(bam_path: P) -> Result<AlignmentStats> {
-    let mut bam_reader = BamReader::new(bam_path)?;
+    let mut reader = bam::Reader::from_path(bam_path.as_ref()).map_err(|e| {
+        AnnoRefineError::BamParse(format!(
+            "Failed to open BAM file {}: {}",
+            bam_path.as_ref().display(),
+            e
+        ))
+    })?;
+    let header = reader.header().clone();
     let mut total_reads = 0;
     let mut mapped_reads = 0;
     let mut spliced_reads = 0;
@@ -401,18 +521,17 @@ pub fn get_basic_alignment_stats<P: AsRef<Path>>(bam_path: P) -> Result<Alignmen
     let mut forward_reads = 0;
     let mut reverse_reads = 0;
 
-    // Sample a reasonable number of reads for basic stats
     const MAX_SAMPLE_READS: u32 = 10000;
     let mut sampled = 0;
 
-    for result in bam_reader.reader.records() {
+    for result in reader.records() {
         if sampled >= MAX_SAMPLE_READS {
             break;
         }
 
         let record = result.map_err(|e| AnnoRefineError::BamParse(e.to_string()))?;
 
-        if record.is_unmapped() {
+        if !is_valid_primary_record(&record) {
             continue;
         }
 
@@ -420,8 +539,7 @@ pub fn get_basic_alignment_stats<P: AsRef<Path>>(bam_path: P) -> Result<Alignmen
         mapped_reads += 1;
         sampled += 1;
 
-        // Parse alignment to get strand and splice info
-        match parse_bam_record(&record, &bam_reader.header) {
+        match parse_bam_record(&record, &header) {
             Ok(alignment) => {
                 match alignment.strand {
                     Strand::Forward => forward_reads += 1,
@@ -434,11 +552,10 @@ pub fn get_basic_alignment_stats<P: AsRef<Path>>(bam_path: P) -> Result<Alignmen
                     total_splice_junctions += alignment.splice_junctions.len() as u64;
                 }
             }
-            Err(_) => continue, // Skip problematic records
+            Err(_) => continue,
         }
     }
 
-    // For basic stats, assume unstranded
     Ok(AlignmentStats {
         total_reads,
         mapped_reads,
@@ -458,17 +575,30 @@ pub fn get_alignment_stats_with_gene_models<P: AsRef<Path>>(
     strand_bias_threshold: f64,
     max_reads_for_strand_detection: u32,
 ) -> Result<AlignmentStats> {
-    let bam_path = bam_path.as_ref();
-
-    // Use gene-model-based strand detection for accurate sampling
-    let strand_stats = detect_strand_bias_with_gene_models(
+    get_alignment_stats_with_gene_models_mapped(
         bam_path,
+        gene_models,
+        strand_bias_threshold,
+        max_reads_for_strand_detection,
+        None,
+    )
+}
+
+/// Calculate alignment statistics using gene models on both strands with optional contig mapping.
+pub fn get_alignment_stats_with_gene_models_mapped<P: AsRef<Path>>(
+    bam_path: P,
+    gene_models: &[crate::types::GeneModel],
+    strand_bias_threshold: f64,
+    max_reads_for_strand_detection: u32,
+    contig_map: Option<&HashMap<String, String>>,
+) -> Result<AlignmentStats> {
+    detect_strand_bias_with_gene_models(
+        bam_path.as_ref(),
         gene_models,
         max_reads_for_strand_detection,
         strand_bias_threshold,
-    )?;
-
-    Ok(strand_stats)
+        contig_map,
+    )
 }
 
 /// Legacy function for backward compatibility
@@ -477,7 +607,6 @@ pub fn get_alignment_stats_with_config<P: AsRef<Path>>(
     strand_bias_threshold: f64,
     max_reads_for_strand_detection: u32,
 ) -> Result<AlignmentStats> {
-    // Fallback to simple sequential sampling when no gene models available
     detect_strand_bias_sequential(
         bam_path,
         max_reads_for_strand_detection,
@@ -485,12 +614,13 @@ pub fn get_alignment_stats_with_config<P: AsRef<Path>>(
     )
 }
 
-/// Gene-model-based strand detection that samples from known gene regions
+/// Gene-model-based strand detection that samples from known gene regions on both strands
 fn detect_strand_bias_with_gene_models<P: AsRef<Path>>(
     bam_path: P,
     gene_models: &[crate::types::GeneModel],
     max_reads_for_strand_detection: u32,
     strand_bias_threshold: f64,
+    contig_map: Option<&HashMap<String, String>>,
 ) -> Result<AlignmentStats> {
     let bam_path = bam_path.as_ref();
 
@@ -505,11 +635,13 @@ fn detect_strand_bias_with_gene_models<P: AsRef<Path>>(
         gene_models.len()
     );
 
-    // Sample alignments from selected gene models
-    let sampled_alignments =
-        sample_alignments_from_gene_models(bam_path, gene_models, max_reads_for_strand_detection)?;
+    let sampled_alignments = sample_alignments_from_gene_models(
+        bam_path,
+        gene_models,
+        max_reads_for_strand_detection,
+        contig_map,
+    )?;
 
-    // Calculate statistics from sampled alignments
     calculate_stats_from_alignments(sampled_alignments, strand_bias_threshold)
 }
 
@@ -541,31 +673,30 @@ fn detect_strand_bias_sequential<P: AsRef<Path>>(
 
         total_reads += 1;
 
-        if !record.is_unmapped() && !record.is_secondary() && !record.is_duplicate() {
+        if is_valid_primary_record(&record) {
             mapped_reads += 1;
 
-            // Count strand orientation
             if record.is_reverse() {
                 reverse_reads += 1;
             } else {
                 forward_reads += 1;
             }
 
-            // Check for splice junctions
-            if let Some(cigar) = record.cigar_cached() {
-                let mut has_splice = false;
-                for operation in cigar.iter() {
-                    if let bam::record::Cigar::RefSkip(_) = operation {
-                        has_splice = true;
-                        total_splice_junctions += 1;
-                    }
-                }
-                if has_splice {
-                    spliced_reads += 1;
-                }
+            let count_ref_skips = |ops: &mut dyn Iterator<Item = &bam::record::Cigar>| -> u64 {
+                ops.filter(|op| matches!(op, bam::record::Cigar::RefSkip(_)))
+                    .count() as u64
+            };
+            let n_junctions = if let Some(cigar) = record.cigar_cached() {
+                count_ref_skips(&mut cigar.iter())
+            } else {
+                let cigar = record.cigar();
+                count_ref_skips(&mut cigar.iter())
+            };
+            if n_junctions > 0 {
+                spliced_reads += 1;
+                total_splice_junctions += n_junctions;
             }
 
-            // Stop early if we've sampled enough reads
             if mapped_reads >= max_reads_for_strand_detection as u64 {
                 debug!(
                     "Sampled {} mapped reads for strand detection, stopping early",
@@ -576,7 +707,6 @@ fn detect_strand_bias_sequential<P: AsRef<Path>>(
         }
     }
 
-    // Calculate strand bias
     let (strand_bias, strand_bias_ratio) =
         detect_strand_bias(forward_reads, reverse_reads, strand_bias_threshold);
 
@@ -592,52 +722,54 @@ fn detect_strand_bias_sequential<P: AsRef<Path>>(
     })
 }
 
-/// Sample alignments from forward strand genes only for strand detection
+/// Sample first-in-pair / single-end alignments from stranded gene models (both `+` and `-`).
 fn sample_alignments_from_gene_models<P: AsRef<Path>>(
     bam_path: P,
     gene_models: &[crate::types::GeneModel],
     max_reads: u32,
-) -> Result<Vec<(RnaSeqAlignment, crate::types::Strand)>> {
+    contig_map: Option<&HashMap<String, String>>,
+) -> Result<Vec<(RnaSeqAlignment, Strand)>> {
     let mut bam_reader = BamReader::new(bam_path)?;
     let mut sampled_alignments = Vec::new();
 
-    // Only use forward strand genes for strand detection
-    let mut forward_genes: Vec<&crate::types::GeneModel> = gene_models
+    let mut stranded_genes: Vec<&crate::types::GeneModel> = gene_models
         .iter()
-        .filter(|gene| gene.strand == crate::types::Strand::Forward)
+        .filter(|gene| matches!(gene.strand, Strand::Forward | Strand::Reverse))
         .collect();
 
-    // Shuffle to get random sampling
     use rand::seq::SliceRandom;
     use rand::thread_rng;
     let mut rng = thread_rng();
-    forward_genes.shuffle(&mut rng);
+    stranded_genes.shuffle(&mut rng);
 
-    // Target: ~50 forward strand genes (or as many as available)
     let target_genes = 50;
-    let forward_sample_size = target_genes.min(forward_genes.len());
+    let sample_size = target_genes.min(stranded_genes.len());
 
     debug!(
-        "Sampling from {} forward strand genes for strand detection",
-        forward_sample_size
+        "Sampling from {} stranded genes for strand detection",
+        sample_size
     );
 
-    if forward_sample_size == 0 {
+    if sample_size == 0 {
         return Err(AnnoRefineError::BamParse(
-            "No forward strand genes found for strand detection".to_string(),
+            "No stranded gene models found for strand detection".to_string(),
         ));
     }
 
-    let reads_per_gene = (max_reads as usize / forward_sample_size).max(10); // At least 10 reads per gene
+    let reads_per_gene = (max_reads as usize / sample_size).max(10);
 
-    // Sample from forward strand genes only
-    for gene in forward_genes.iter().take(forward_sample_size) {
+    for gene in stranded_genes.iter().take(sample_size) {
         if sampled_alignments.len() >= max_reads as usize {
             break;
         }
 
+        let bam_chrom = contig_map
+            .and_then(|m| m.get(&gene.chromosome))
+            .map(String::as_str)
+            .unwrap_or(&gene.chromosome);
+
         let gene_region = GenomicInterval {
-            chromosome: gene.chromosome.clone(),
+            chromosome: bam_chrom.to_string(),
             start: gene.start,
             end: gene.end,
             strand: gene.strand,
@@ -645,27 +777,21 @@ fn sample_alignments_from_gene_models<P: AsRef<Path>>(
 
         match bam_reader.get_alignments_in_region(&gene_region) {
             Ok(alignments) => {
-                // Filter for first-in-pair reads only (for paired-end stranded libraries)
                 let first_in_pair_alignments: Vec<_> = alignments
                     .into_iter()
-                    .filter(|alignment| {
-                        // For strand detection, we only want first-in-pair reads from paired-end data
-                        // or all reads from single-end data
-                        !alignment.is_paired || alignment.is_first_in_pair
-                    })
+                    .filter(|alignment| !alignment.is_paired || alignment.is_first_in_pair)
                     .take(reads_per_gene)
                     .collect();
 
                 let count = first_in_pair_alignments.len();
 
-                // Add gene strand information to each alignment
                 for alignment in first_in_pair_alignments {
                     sampled_alignments.push((alignment, gene.strand));
                 }
 
                 debug!(
-                    "Sampled {} alignments from forward gene {} ({}:{}-{})",
-                    count, gene.id, gene.chromosome, gene.start, gene.end
+                    "Sampled {} alignments from gene {} ({}:{}-{}, {})",
+                    count, gene.id, bam_chrom, gene.start, gene.end, gene.strand
                 );
             }
             Err(e) => {
@@ -675,81 +801,63 @@ fn sample_alignments_from_gene_models<P: AsRef<Path>>(
     }
 
     debug!(
-        "Total sampled alignments for strand detection: {} from {} forward strand genes (first-in-pair only)",
+        "Total sampled alignments for strand detection: {} from {} stranded genes (first-in-pair/SE)",
         sampled_alignments.len(),
-        forward_sample_size
+        sample_size
     );
 
     Ok(sampled_alignments)
 }
 
-/// Calculate alignment statistics from forward-gene-only sampling for RF/FR/unstranded detection
+/// Calculate alignment statistics relative to gene strand for RF/FR/unstranded detection
 fn calculate_stats_from_alignments(
-    alignments_with_gene_strand: Vec<(RnaSeqAlignment, crate::types::Strand)>,
+    alignments_with_gene_strand: Vec<(RnaSeqAlignment, Strand)>,
     strand_bias_threshold: f64,
 ) -> Result<AlignmentStats> {
     let total_reads = alignments_with_gene_strand.len() as u64;
-    let mapped_reads = alignments_with_gene_strand.len() as u64; // All sampled alignments are mapped
+    let mapped_reads = alignments_with_gene_strand.len() as u64;
     let mut spliced_reads = 0;
     let mut total_splice_junctions = 0;
 
-    // Read orientation counters (all from forward strand genes)
-    let mut forward_reads = 0; // Reads aligned in forward direction
-    let mut reverse_reads = 0; // Reads aligned in reverse direction
+    let mut same_strand_reads = 0u64;
+    let mut opposite_strand_reads = 0u64;
 
-    for (alignment, _gene_strand) in alignments_with_gene_strand {
-        // Count read orientations (all genes are forward strand)
-        match alignment.strand {
-            Strand::Forward => forward_reads += 1,
-            Strand::Reverse => reverse_reads += 1,
-            Strand::Unknown => continue, // Skip unknown strand alignments
+    for (alignment, gene_strand) in alignments_with_gene_strand {
+        if alignment.strand == Strand::Unknown || gene_strand == Strand::Unknown {
+            continue;
+        }
+        if alignment.strand == gene_strand {
+            same_strand_reads += 1;
+        } else {
+            opposite_strand_reads += 1;
         }
 
-        // Count splice junctions
         if !alignment.splice_junctions.is_empty() {
             spliced_reads += 1;
             total_splice_junctions += alignment.splice_junctions.len() as u64;
         }
     }
 
-    // Calculate strand bias based on read orientations from forward genes
-    let total_strand_informative = forward_reads + reverse_reads;
-    let forward_ratio = if total_strand_informative > 0 {
-        forward_reads as f64 / total_strand_informative as f64
+    let total_informative = same_strand_reads + opposite_strand_reads;
+    let same_ratio = if total_informative > 0 {
+        same_strand_reads as f64 / total_informative as f64
     } else {
-        0.5 // Default to unstranded if no informative reads
+        0.5
     };
 
-    // Determine library type based on read orientations from forward strand genes:
-    // - FR libraries: reads align in same direction as gene (forward) -> high forward_ratio
-    // - RF libraries: reads align opposite to gene (reverse) -> low forward_ratio
-    // - Unstranded: reads are ~50/50 forward/reverse -> forward_ratio ~0.5
-    let strand_bias = if forward_ratio >= strand_bias_threshold {
-        StrandBias::ForwardStranded // FR library (reads same direction as gene)
-    } else if forward_ratio <= (1.0 - strand_bias_threshold) {
-        StrandBias::ReverseStranded // RF library (reads opposite to gene)
+    let strand_bias = if same_ratio >= strand_bias_threshold {
+        StrandBias::ForwardStranded
+    } else if same_ratio <= (1.0 - strand_bias_threshold) {
+        StrandBias::ReverseStranded
     } else {
-        StrandBias::Unstranded // Unstranded library (~50/50)
+        StrandBias::Unstranded
     };
 
-    // Determine library type string for logging
-    let library_type = if forward_ratio >= strand_bias_threshold {
-        "FR (forward/reverse)"
-    } else if forward_ratio <= (1.0 - strand_bias_threshold) {
-        "RF (reverse/forward)"
-    } else {
-        "unstranded"
-    };
+    let strand_bias_ratio = same_ratio.max(1.0 - same_ratio);
 
     debug!(
-        "Forward-gene strand detection (first-in-pair only): Forward reads: {}, Reverse reads: {}, Forward ratio: {:.3}",
-        forward_reads, reverse_reads, forward_ratio
-    );
-
-    debug!(
-        "Library type detected: {} ({:.1}% forward reads from forward genes, first-in-pair only)",
-        library_type,
-        forward_ratio * 100.0
+        "Strand detection (first-in-pair/SE): same-strand={}, opposite-strand={}, same_ratio={:.3}, detected={}",
+        same_strand_reads, opposite_strand_reads, same_ratio, strand_bias
     );
 
     Ok(AlignmentStats {
@@ -757,10 +865,10 @@ fn calculate_stats_from_alignments(
         mapped_reads,
         spliced_reads,
         total_splice_junctions,
-        forward_reads,
-        reverse_reads,
+        forward_reads: same_strand_reads,
+        reverse_reads: opposite_strand_reads,
         strand_bias,
-        strand_bias_ratio: forward_ratio, // Use forward ratio as the bias ratio
+        strand_bias_ratio,
     })
 }
 
@@ -837,7 +945,7 @@ impl std::fmt::Display for AlignmentStats {
 pub fn filter_alignments_by_library_type(
     alignments: Vec<RnaSeqAlignment>,
     gene_strand: Strand,
-    library_type: crate::types::LibraryType,
+    library_type: LibraryType,
 ) -> Vec<RnaSeqAlignment> {
     alignments
         .into_iter()
@@ -849,66 +957,13 @@ pub fn filter_alignments_by_library_type(
 fn should_use_alignment_for_gene(
     alignment: &RnaSeqAlignment,
     gene_strand: Strand,
-    library_type: crate::types::LibraryType,
+    library_type: LibraryType,
 ) -> bool {
-    use crate::types::LibraryType;
-
-    match library_type {
-        // Auto-detection: use all reads (strand detection will handle this)
-        LibraryType::Auto => true,
-
-        // Single-end libraries
-        LibraryType::SingleForward => {
-            // For single-end forward: use forward reads for forward genes, reverse reads for reverse genes
-            match (gene_strand, alignment.strand) {
-                (Strand::Forward, Strand::Forward) => true,
-                (Strand::Reverse, Strand::Reverse) => true,
-                _ => false,
-            }
-        }
-        LibraryType::SingleReverse => {
-            // For single-end reverse: use reverse reads for forward genes, forward reads for reverse genes
-            match (gene_strand, alignment.strand) {
-                (Strand::Forward, Strand::Reverse) => true,
-                (Strand::Reverse, Strand::Forward) => true,
-                _ => false,
-            }
-        }
-        LibraryType::SingleUnstranded => {
-            // For single-end unstranded: use all reads
-            true
-        }
-
-        // Paired-end libraries (only use first-in-pair reads for strand determination)
-        LibraryType::PairedFR => {
-            // FR library: first-in-pair reads align same direction as gene
-            if alignment.is_paired && !alignment.is_first_in_pair {
-                return false; // Skip second-in-pair reads
-            }
-            match (gene_strand, alignment.strand) {
-                (Strand::Forward, Strand::Forward) => true,
-                (Strand::Reverse, Strand::Reverse) => true,
-                _ => false,
-            }
-        }
-        LibraryType::PairedRF => {
-            // RF library: first-in-pair reads align opposite direction to gene
-            if alignment.is_paired && !alignment.is_first_in_pair {
-                return false; // Skip second-in-pair reads
-            }
-            match (gene_strand, alignment.strand) {
-                (Strand::Forward, Strand::Reverse) => true,
-                (Strand::Reverse, Strand::Forward) => true,
-                _ => false,
-            }
-        }
-        LibraryType::PairedUnstranded => {
-            // For paired-end unstranded: use all first-in-pair reads (or all reads if single-end)
-            if alignment.is_paired {
-                alignment.is_first_in_pair
-            } else {
-                true
-            }
-        }
-    }
+    let tx_strand = inferred_transcript_strand(
+        alignment.strand,
+        alignment.is_paired,
+        alignment.is_first_in_pair,
+        library_type,
+    );
+    strand_matches_gene(tx_strand, gene_strand, library_type)
 }

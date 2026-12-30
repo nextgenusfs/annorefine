@@ -1,10 +1,10 @@
 //! Command-line interface for bam2hints functionality
 
-use annorefine::bam::{parse_bam_record, BamReader};
+use annorefine::bam::is_valid_primary_record;
 use annorefine::bam2hints::Bam2HintsConverter;
-use annorefine::hints_output::{HintsStatistics, HintsWriter};
+use annorefine::hints_output::{utils::remove_redundant_hints, HintsWriter};
 use annorefine::logging::init_logger;
-use annorefine::types::{Bam2HintsConfig, GenomicInterval, LibraryType, Strand, StrandBias};
+use annorefine::types::{Bam2HintsConfig, LibraryType, StrandBias};
 use anyhow::Context;
 use clap::Parser;
 use log::{debug, info, warn};
@@ -107,9 +107,7 @@ pub struct Bam2HintsCommand {
     #[arg(short = 't', long = "threads")]
     pub threads: Option<usize>,
 
-    /// Library strandedness specification
-    /// Options: FR, RF, UU
-    /// FR = paired-end forward/reverse, RF = paired-end reverse/forward, UU = paired-end unstranded
+    /// Library strandedness specification (FR, RF, UU, F, R, U)
     #[arg(long = "stranded", value_name = "TYPE", required = true)]
     pub stranded: String,
 
@@ -121,7 +119,6 @@ pub struct Bam2HintsCommand {
 impl Bam2HintsCommand {
     /// Execute the bam2hints command
     pub fn run(&self) -> anyhow::Result<()> {
-        // Initialize logging using the same system as UTRs command
         init_logger(self.verbose, None)?;
 
         info!(
@@ -131,7 +128,6 @@ impl Bam2HintsCommand {
         info!("Input BAM: {}", self.input.display());
         info!("Output GFF: {}", self.output.display());
 
-        // Set thread count - default to single-threaded
         let num_threads = self.threads.unwrap_or(1);
         if num_threads > 1 {
             rayon::ThreadPoolBuilder::new()
@@ -140,29 +136,21 @@ impl Bam2HintsCommand {
                 .with_context(|| format!("Failed to set thread count: {}", num_threads))?;
             info!("Using {} threads for parallel processing", num_threads);
         } else {
-            let num_threads = rayon::current_num_threads();
-            info!(
-                "Using {} threads for parallel processing (auto-detected)",
-                num_threads
-            );
+            info!("Using 1 thread (single-threaded mode)");
         }
 
-        // Validate input parameters
         self.validate_parameters()?;
-        info!("All input files validated successfully");
 
-        // Input is now required, so we can use it directly
-        let input_path = &self.input;
-
-        // Step 1: Determine library type and strand bias (manual specification only)
-        info!("Step 1: Using specified library strandedness");
-        let (library_type, strand_bias) = match self.stranded.as_str() {
+        let (library_type, strand_bias) = match self.stranded.to_uppercase().as_str() {
             "FR" => (LibraryType::PairedFR, StrandBias::ForwardStranded),
             "RF" => (LibraryType::PairedRF, StrandBias::ReverseStranded),
             "UU" => (LibraryType::PairedUnstranded, StrandBias::Unstranded),
+            "F" => (LibraryType::SingleForward, StrandBias::ForwardStranded),
+            "R" => (LibraryType::SingleReverse, StrandBias::ReverseStranded),
+            "U" => (LibraryType::SingleUnstranded, StrandBias::Unstranded),
             _ => {
                 return Err(anyhow::anyhow!(
-                    "Invalid stranded type '{}'. Valid options: FR, RF, UU",
+                    "Invalid stranded type '{}'. Valid options: FR, RF, UU, F, R, U",
                     self.stranded
                 ));
             }
@@ -170,29 +158,20 @@ impl Bam2HintsCommand {
         info!("Using specified library type: {}", library_type);
         info!("Library strandedness determined: {}", strand_bias);
 
-        // Step 2: Create configuration and open files
-        info!("Step 2: Setting up configuration and opening files");
         let config = self.create_config(library_type, strand_bias);
         debug!("Configuration: {:?}", config);
 
-        let mut bam_reader = BamReader::new(input_path)
-            .with_context(|| format!("Failed to open BAM file: {}", input_path.display()))?;
-        info!("BAM file opened successfully");
-
-        // Open output file
         let output: Box<dyn Write> =
             Box::new(BufWriter::new(File::create(&self.output).with_context(
                 || format!("Failed to create output file: {}", self.output.display()),
             )?));
-        info!("Output file created: {}", self.output.display());
 
-        // Step 3: Process BAM file and generate hints
         if num_threads > 1 {
-            info!("Step 3: Processing BAM file with {} threads", num_threads);
-            self.process_bam_file_parallel(&mut bam_reader, output, config)?;
+            info!("Processing BAM file with {} threads", num_threads);
+            self.process_bam_file_parallel(output, config)?;
         } else {
-            info!("Step 3: Processing BAM file in single-threaded mode");
-            self.process_bam_file_single_threaded(&mut bam_reader, output, config)?;
+            info!("Processing BAM file in single-threaded mode");
+            self.process_bam_file_single_threaded(output, config)?;
         }
 
         info!("BAM to hints conversion completed successfully");
@@ -202,6 +181,12 @@ impl Bam2HintsCommand {
 
     /// Validate command-line parameters
     fn validate_parameters(&self) -> anyhow::Result<()> {
+        if self.exon_hints && self.introns_only {
+            return Err(anyhow::anyhow!(
+                "Cannot specify both --exonhints and --intronsonly"
+            ));
+        }
+
         if self.max_gap_len >= self.min_intron_len {
             return Err(anyhow::anyhow!(
                 "maxgaplen ({}) must be less than minintronlen ({})",
@@ -223,6 +208,7 @@ impl Bam2HintsCommand {
 
     /// Create configuration from command-line arguments
     fn create_config(&self, library_type: LibraryType, strand_bias: StrandBias) -> Bam2HintsConfig {
+        let introns_only = self.introns_only && !self.exon_hints;
         Bam2HintsConfig {
             priority: self.priority,
             max_gap_len: self.max_gap_len,
@@ -232,34 +218,41 @@ impl Bam2HintsCommand {
             max_query_gap_len: self.max_query_gap_len,
             exonpart_cutoff: self.exonpart_cutoff,
             source: self.source.clone(),
-            introns_only: self.introns_only, // True if --intronsonly flag is set, false otherwise
+            introns_only,
             no_multiplicity: self.no_multiplicity,
             remove_redundant: self.remove_redundant,
             max_coverage: self.max_coverage,
             min_mapping_quality: self.min_mapping_quality,
             filter_multimappers: self.filter_multimappers,
-            // Enable splice sites by default when not introns-only, unless explicitly disabled
-            splice_sites_on: self.splice_sites_on || !self.introns_only,
+            splice_sites_on: self.splice_sites_on || self.exon_hints || !introns_only,
             truncated_splice_sites: self.truncated_splice_sites,
             score: self.score,
             max_gene_len: self.max_gene_len,
             library_type,
             strand_bias,
-            contig_map: std::collections::HashMap::new(), // CLI doesn't support contig mapping
+            contig_map: std::collections::HashMap::new(),
         }
     }
 
-    /// Process the BAM file in parallel and generate hints
+    /// Process the BAM file in parallel by streaming each chromosome directly
     fn process_bam_file_parallel(
         &self,
-        bam_reader: &mut BamReader,
         output: Box<dyn Write>,
         config: Bam2HintsConfig,
     ) -> anyhow::Result<()> {
-        let mut hints_writer = HintsWriter::new(output);
-        let _statistics = HintsStatistics::new();
+        let header_reader =
+            rust_htslib::bam::IndexedReader::from_path(&self.input).with_context(|| {
+                format!("Failed to open indexed BAM file: {}", self.input.display())
+            })?;
+        let chromosomes: Vec<String> = header_reader
+            .header()
+            .target_names()
+            .iter()
+            .map(|name| String::from_utf8_lossy(name).to_string())
+            .collect();
+        drop(header_reader);
 
-        // Write header
+        let mut hints_writer = HintsWriter::new(output);
         let input_name = self.input.display().to_string();
         let config_summary = format!(
             "priority={}, source={}, introns_only={}, max_coverage={}",
@@ -267,40 +260,32 @@ impl Bam2HintsCommand {
         );
         hints_writer.write_header(&input_name, &config_summary)?;
 
-        info!("Processing BAM alignments in parallel...");
-
-        // Get all chromosome names from BAM header (preserving order)
-        let chromosomes = self.get_chromosomes_from_bam(bam_reader)?;
-        info!("Found {} chromosomes to process", chromosomes.len());
-
-        // Process chromosomes in parallel but collect results in BAM header order
         let chromosome_results: anyhow::Result<Vec<_>> = chromosomes
             .par_iter()
             .map(|chromosome| self.process_chromosome_parallel(chromosome, &config))
             .collect();
 
-        let chromosome_results = chromosome_results?;
-
-        // Collect and merge all hints in BAM header order
         let mut all_hints = Vec::new();
-        let mut total_processed = 0;
-        let mut _total_with_hints = 0;
+        let mut total_processed = 0u64;
+        let mut total_with_hints = 0u64;
 
-        // Process results in the same order as chromosomes (BAM header order)
-        for (hints, processed, with_hints) in chromosome_results {
+        for (hints, processed, with_hints) in chromosome_results? {
             all_hints.extend(hints);
             total_processed += processed;
-            _total_with_hints += with_hints;
+            total_with_hints += with_hints;
+        }
+
+        if config.remove_redundant {
+            all_hints = remove_redundant_hints(all_hints);
         }
 
         info!(
-            "Processed {} alignments total, {} generated hints",
+            "Processed {} alignments total ({} generated hints, {} output hints before coverage filter)",
             total_processed,
+            total_with_hints,
             all_hints.len()
         );
 
-        // Apply coverage filtering if enabled and write hints
-        // Sort hints using BAM header chromosome order for deterministic output
         if config.max_coverage > 0 {
             hints_writer.write_hints_with_coverage_filter_ordered(
                 all_hints,
@@ -310,82 +295,45 @@ impl Bam2HintsCommand {
         } else {
             hints_writer.write_hints_sorted_by_chromosome_order(all_hints, &chromosomes)?;
         }
+        hints_writer.flush()?;
 
         Ok(())
     }
 
-    /// Get chromosome names from BAM header
-    fn get_chromosomes_from_bam(&self, bam_reader: &BamReader) -> anyhow::Result<Vec<String>> {
-        let header = bam_reader.get_header();
-        let mut chromosomes = Vec::new();
-
-        for i in 0..header.target_count() {
-            let chr_name = String::from_utf8_lossy(header.target_names()[i as usize]).to_string();
-            chromosomes.push(chr_name);
-        }
-
-        Ok(chromosomes)
-    }
-
-    /// Process a single chromosome in parallel
+    /// Stream a single chromosome directly from an indexed BAM without buffering all alignments
     fn process_chromosome_parallel(
         &self,
         chromosome: &str,
         config: &Bam2HintsConfig,
     ) -> anyhow::Result<(Vec<annorefine::types::AugustusHint>, u64, u64)> {
-        // Create a new BAM reader for this thread
-        let input_path = &self.input;
-
-        let mut thread_bam_reader = BamReader::new(input_path)
+        let mut reader = rust_htslib::bam::IndexedReader::from_path(&self.input)
             .with_context(|| format!("Failed to open BAM file for chromosome {}", chromosome))?;
+        let header = reader.header().clone();
+        let tid = header
+            .tid(chromosome.as_bytes())
+            .with_context(|| format!("Chromosome '{}' not found in BAM header", chromosome))?;
+        reader
+            .fetch(tid)
+            .with_context(|| format!("Failed to fetch chromosome {}", chromosome))?;
 
         let mut converter = Bam2HintsConverter::new(config.clone());
         let mut processed_count = 0u64;
         let mut hints_count = 0u64;
 
-        debug!("Processing chromosome: {}", chromosome);
-
-        // Create a region covering the entire chromosome
-        // We'll get the chromosome length from the BAM header
-        let chr_length = thread_bam_reader
-            .get_chromosome_length(chromosome)
-            .with_context(|| format!("Failed to get length for chromosome {}", chromosome))?;
-        let region = GenomicInterval {
-            chromosome: chromosome.to_string(),
-            start: 1,
-            end: chr_length,
-            strand: Strand::Forward, // We'll process both strands
-        };
-
-        // Get all alignments for this chromosome
-        match thread_bam_reader.get_alignments_in_region(&region) {
-            Ok(alignments) => {
-                debug!(
-                    "Processing {} alignments from chromosome {}",
-                    alignments.len(),
-                    chromosome
-                );
-
-                for alignment in &alignments {
-                    processed_count += 1;
-
-                    if let Err(e) = converter.process_alignment(alignment) {
-                        warn!("Failed to process alignment {}: {}", alignment.read_name, e);
-                        continue;
-                    }
-                    hints_count += 1;
-                }
+        for result in reader.records() {
+            let record = result.with_context(|| "Failed to read BAM record")?;
+            if !is_valid_primary_record(&record) {
+                continue;
             }
-            Err(e) => {
-                warn!(
-                    "Failed to get alignments for chromosome {}: {}",
-                    chromosome, e
-                );
-                return Ok((Vec::new(), 0, 0));
+            processed_count += 1;
+
+            match converter.process_bam_record(&record, &header, Some(chromosome)) {
+                Ok(true) => hints_count += 1,
+                Ok(false) => {}
+                Err(e) => warn!("Failed to process alignment on {}: {}", chromosome, e),
             }
         }
 
-        // Get generated hints
         let hints = converter.get_hints();
         debug!(
             "Generated {} hints from chromosome {}",
@@ -396,73 +344,39 @@ impl Bam2HintsCommand {
         Ok((hints, processed_count, hints_count))
     }
 
-    /// Process the BAM file in single-threaded mode and generate hints
+    /// Process the BAM file in single-threaded mode with a single BAM open (no `.bai` required)
     fn process_bam_file_single_threaded(
         &self,
-        _bam_reader: &mut BamReader,
         output: Box<dyn Write>,
         config: Bam2HintsConfig,
     ) -> anyhow::Result<()> {
-        info!("Processing BAM file in single-threaded mode");
-
-        // Create converter
         let mut converter = Bam2HintsConverter::new(config.clone());
 
-        // Open BAM file using rust-htslib directly for record iteration
-        let input_path = &self.input;
-        let mut reader = rust_htslib::bam::Reader::from_path(input_path)
-            .with_context(|| format!("Failed to open BAM file: {}", input_path.display()))?;
-
-        // Get header before iterating
+        let mut reader = rust_htslib::bam::Reader::from_path(&self.input)
+            .with_context(|| format!("Failed to open BAM file: {}", self.input.display()))?;
         let header = reader.header().clone();
+        let chromosomes: Vec<String> = header
+            .target_names()
+            .iter()
+            .map(|name| String::from_utf8_lossy(name).to_string())
+            .collect();
 
-        // Get chromosome order from BAM header for deterministic sorting
-        let mut chromosomes = Vec::new();
-        for i in 0..header.target_count() {
-            let chr_name = String::from_utf8_lossy(header.target_names()[i as usize]).to_string();
-            chromosomes.push(chr_name);
-        }
-
-        // Process all alignments
-        let mut processed_count = 0;
-        let mut hints_count = 0;
-        info!("Starting to process BAM records...");
+        let mut processed_count = 0u64;
+        let mut hints_count = 0u64;
 
         for result in reader.records() {
             let record = result.with_context(|| "Failed to read BAM record")?;
-
-            // Skip unmapped reads
-            if record.is_unmapped() {
-                continue;
-            }
-
-            // Skip secondary alignments and duplicates
-            if record.is_secondary() || record.is_duplicate() {
+            if !is_valid_primary_record(&record) {
                 continue;
             }
 
             processed_count += 1;
-
-            // Log progress every 100,000 records
-            if processed_count % 100_000 == 0 {
+            if processed_count.is_multiple_of(100_000) {
                 info!("Processed {} alignments so far...", processed_count);
             }
 
-            // Parse BAM record into RnaSeqAlignment
-            match parse_bam_record(&record, &header) {
-                Ok(alignment) => {
-                    match converter.process_alignment(&alignment) {
-                        Ok(_) => hints_count += 1,
-                        Err(_) => {
-                            // Skip alignments that can't be processed
-                            continue;
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Skip records that can't be parsed
-                    continue;
-                }
+            if let Ok(true) = converter.process_bam_record(&record, &header, None) {
+                hints_count += 1;
             }
         }
 
@@ -471,23 +385,21 @@ impl Bam2HintsCommand {
             processed_count, hints_count
         );
 
-        // Get generated hints
-        let hints = converter.get_hints();
+        let mut hints = converter.get_hints();
+        if config.remove_redundant {
+            hints = remove_redundant_hints(hints);
+        }
         info!("Total hints generated: {}", hints.len());
 
-        // Write hints to output
         let mut hints_writer = HintsWriter::new(output);
-
-        // Write header
         let config_summary = format!(
             "priority={}, source={}, introns_only={}, max_coverage={}",
             config.priority, config.source, config.introns_only, config.max_coverage
         );
         hints_writer
-            .write_header(input_path.to_string_lossy().as_ref(), &config_summary)
+            .write_header(self.input.to_string_lossy().as_ref(), &config_summary)
             .with_context(|| "Failed to write hints header")?;
 
-        // Write hints with coverage filter if specified, using BAM header chromosome order
         if config.max_coverage > 0 {
             hints_writer
                 .write_hints_with_coverage_filter_ordered(hints, config.max_coverage, &chromosomes)
@@ -497,6 +409,7 @@ impl Bam2HintsCommand {
                 .write_hints_sorted_by_chromosome_order(hints, &chromosomes)
                 .with_context(|| "Failed to write hints")?;
         }
+        hints_writer.flush()?;
 
         Ok(())
     }

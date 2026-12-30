@@ -99,11 +99,10 @@ impl Gff3Writer {
             let mut change_details = Vec::new();
 
             for transcript in &gene_model.transcripts {
-                // Calculate current CDS length
                 let current_cds_length: u64 = transcript
                     .cds_regions
                     .iter()
-                    .map(|cds| cds.end - cds.start)
+                    .map(|cds| cds.end - cds.start + 1)
                     .sum();
 
                 // Get original CDS length
@@ -196,7 +195,7 @@ impl Gff3Writer {
             let current_cds_length: u64 = transcript
                 .cds_regions
                 .iter()
-                .map(|cds| cds.end - cds.start)
+                .map(|cds| cds.end - cds.start + 1)
                 .sum();
 
             let original_cds_length = gene_model
@@ -380,6 +379,7 @@ impl Gff3Writer {
     }
 
     /// Write a generic GFF3 feature
+    #[allow(clippy::too_many_arguments)]
     fn write_feature(
         &mut self,
         seqid: &str,
@@ -414,17 +414,42 @@ impl Gff3Writer {
     }
 }
 
-/// Format GFF3 attributes
+/// Percent-encode reserved GFF3 column-9 characters per the GFF3 specification.
+fn gff3_url_encode(s: &str) -> String {
+    let mut encoded = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            ';' => encoded.push_str("%3B"),
+            '=' => encoded.push_str("%3D"),
+            ',' => encoded.push_str("%2C"),
+            '&' => encoded.push_str("%26"),
+            '\t' => encoded.push_str("%09"),
+            '\r' => encoded.push_str("%0D"),
+            '\n' => encoded.push_str("%0A"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
+/// Format GFF3 attributes with spec-compliant URL encoding.
 fn format_attributes(attributes: &HashMap<String, Vec<String>>) -> String {
     if attributes.is_empty() {
         return ".".to_string();
     }
 
-    let mut attr_strings = Vec::new();
+    let mut attr_strings = Vec::with_capacity(attributes.len());
+
+    let push_entry = |out: &mut Vec<String>, key: &str, values: &[String]| {
+        let enc_key = gff3_url_encode(key);
+        let enc_vals: Vec<String> = values.iter().map(|v| gff3_url_encode(v)).collect();
+        out.push(format!("{}={}", enc_key, enc_vals.join(",")));
+    };
 
     // Ensure ID comes first if present
     if let Some(id_values) = attributes.get("ID") {
-        attr_strings.push(format!("ID={}", id_values.join(",")));
+        push_entry(&mut attr_strings, "ID", id_values);
     }
 
     // Add other attributes in alphabetical order
@@ -432,8 +457,7 @@ fn format_attributes(attributes: &HashMap<String, Vec<String>>) -> String {
     other_keys.sort();
 
     for key in other_keys {
-        let values = &attributes[key];
-        attr_strings.push(format!("{}={}", key, values.join(",")));
+        push_entry(&mut attr_strings, key, &attributes[key]);
     }
 
     attr_strings.join(";")
@@ -453,7 +477,6 @@ pub fn validate_gene_models(gene_models: &[GeneModel]) -> Result<()> {
 
 /// Validate a single gene model
 fn validate_gene_model(gene_model: &GeneModel) -> Result<()> {
-    // Check that gene has at least one transcript
     if gene_model.transcripts.is_empty() {
         return Err(AnnoRefineError::InvalidGeneModel(format!(
             "Gene {} has no transcripts",
@@ -461,15 +484,13 @@ fn validate_gene_model(gene_model: &GeneModel) -> Result<()> {
         )));
     }
 
-    // Check gene boundaries
-    if gene_model.start >= gene_model.end {
+    if gene_model.start == 0 || gene_model.start > gene_model.end {
         return Err(AnnoRefineError::InvalidGeneModel(format!(
             "Gene {} has invalid coordinates: {}-{}",
             gene_model.id, gene_model.start, gene_model.end
         )));
     }
 
-    // Validate each transcript
     for transcript in &gene_model.transcripts {
         validate_transcript(transcript, gene_model)?;
     }
@@ -479,7 +500,6 @@ fn validate_gene_model(gene_model: &GeneModel) -> Result<()> {
 
 /// Validate a transcript
 fn validate_transcript(transcript: &Transcript, gene_model: &GeneModel) -> Result<()> {
-    // Check that transcript has at least one exon
     if transcript.exons.is_empty() {
         return Err(AnnoRefineError::InvalidGeneModel(format!(
             "Transcript {} has no exons",
@@ -487,15 +507,13 @@ fn validate_transcript(transcript: &Transcript, gene_model: &GeneModel) -> Resul
         )));
     }
 
-    // Check transcript boundaries
-    if transcript.start >= transcript.end {
+    if transcript.start == 0 || transcript.start > transcript.end {
         return Err(AnnoRefineError::InvalidGeneModel(format!(
             "Transcript {} has invalid coordinates: {}-{}",
             transcript.id, transcript.start, transcript.end
         )));
     }
 
-    // Check that transcript is within gene boundaries
     if transcript.start < gene_model.start || transcript.end > gene_model.end {
         return Err(AnnoRefineError::InvalidGeneModel(format!(
             "Transcript {} extends beyond gene {} boundaries",
@@ -503,19 +521,8 @@ fn validate_transcript(transcript: &Transcript, gene_model: &GeneModel) -> Resul
         )));
     }
 
-    // Validate exons
+    // Validate exon coordinates in O(E)
     for (i, exon) in transcript.exons.iter().enumerate() {
-        if exon.start >= exon.end {
-            return Err(AnnoRefineError::InvalidGeneModel(format!(
-                "Exon {} in transcript {} (gene {}) has invalid coordinates: {}-{}",
-                i + 1,
-                transcript.id,
-                gene_model.id,
-                exon.start,
-                exon.end
-            )));
-        }
-
         if exon.start == 0 {
             return Err(AnnoRefineError::InvalidGeneModel(format!(
                 "Exon {} in transcript {} (gene {}) has zero start coordinate",
@@ -525,86 +532,77 @@ fn validate_transcript(transcript: &Transcript, gene_model: &GeneModel) -> Resul
             )));
         }
 
-        // Check that exons don't overlap (except for alternative splicing)
-        for (j, other_exon) in transcript.exons.iter().enumerate() {
-            if i != j && exons_overlap(exon, other_exon) {
-                return Err(AnnoRefineError::InvalidGeneModel(
-                    format!("Overlapping exons in transcript {} (gene {}): exon {} ({}-{}) and exon {} ({}-{})",
-                        transcript.id, gene_model.id, i + 1, exon.start, exon.end,
-                        j + 1, other_exon.start, other_exon.end)
-                ));
-            }
+        if exon.start > exon.end {
+            return Err(AnnoRefineError::InvalidGeneModel(format!(
+                "Exon {} in transcript {} (gene {}) has invalid coordinates: {}-{}",
+                i + 1,
+                transcript.id,
+                gene_model.id,
+                exon.start,
+                exon.end
+            )));
+        }
+    }
+
+    // Check pairwise exon overlaps in O(E log E)
+    let mut sorted_exons: Vec<(usize, &Exon)> = transcript.exons.iter().enumerate().collect();
+    sorted_exons.sort_by_key(|(_, e)| (e.start, e.end));
+    for pair in sorted_exons.windows(2) {
+        let (i, e1) = pair[0];
+        let (j, e2) = pair[1];
+        if exons_overlap(e1, e2) {
+            return Err(AnnoRefineError::InvalidGeneModel(format!(
+                "Overlapping exons in transcript {} (gene {}): exon {} ({}-{}) and exon {} ({}-{})",
+                transcript.id,
+                gene_model.id,
+                i + 1,
+                e1.start,
+                e1.end,
+                j + 1,
+                e2.start,
+                e2.end
+            )));
         }
     }
 
     Ok(())
 }
 
-/// Check if two exons overlap
+/// Check if two 1-based inclusive exons overlap
 fn exons_overlap(exon1: &Exon, exon2: &Exon) -> bool {
-    exon1.start < exon2.end && exon2.start < exon1.end
+    exon1.start <= exon2.end && exon2.start <= exon1.end
 }
 
-/// Smart chromosome name comparison that handles numerical sorting
-/// Examples: chr1 < chr2 < chr10, scaffold1 < scaffold2 < scaffold10
-fn compare_chromosome_names(a: &str, b: &str) -> std::cmp::Ordering {
-    // Try to extract numeric suffix for smart sorting
-    let extract_parts = |s: &str| -> (String, Option<u64>) {
-        // Find the last sequence of digits
-        let mut last_digit_start = None;
-        let chars: Vec<char> = s.chars().collect();
+/// Split a chromosome name into its non-digit prefix and optional trailing integer without allocating.
+fn split_chrom_suffix(s: &str) -> (&str, Option<u64>) {
+    let bytes = s.as_bytes();
+    let mut digit_start = bytes.len();
+    while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+        digit_start -= 1;
+    }
 
-        for (i, c) in chars.iter().enumerate().rev() {
-            if c.is_ascii_digit() {
-                if last_digit_start.is_none() {
-                    last_digit_start = Some(i);
-                }
-            } else if last_digit_start.is_some() {
-                // Found the start of the prefix
-                let prefix = chars[..=i].iter().collect::<String>();
-                let number_str = chars[i + 1..].iter().collect::<String>();
-                if let Ok(number) = number_str.parse::<u64>() {
-                    return (prefix, Some(number));
-                }
-                break;
-            }
+    if digit_start < bytes.len() {
+        if let Ok(num) = s[digit_start..].parse::<u64>() {
+            return (&s[..digit_start], Some(num));
         }
+    }
 
-        // If we found digits at the start, handle that case
-        if let Some(start) = last_digit_start {
-            if start == 0 {
-                // Entire string is digits
-                if let Ok(number) = s.parse::<u64>() {
-                    return (String::new(), Some(number));
-                }
-            } else {
-                // Digits at the end
-                let prefix = chars[..start].iter().collect::<String>();
-                let number_str = chars[start..].iter().collect::<String>();
-                if let Ok(number) = number_str.parse::<u64>() {
-                    return (prefix, Some(number));
-                }
-            }
-        }
+    (s, None)
+}
 
-        // No numeric suffix found, return the whole string
-        (s.to_string(), None)
-    };
+/// Smart chromosome name comparison that handles numerical sorting without heap allocations.
+/// Examples: chr1 < chr2 < chr10, scaffold1 < scaffold2 < scaffold10, 2 < 10
+pub fn compare_chromosome_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let (prefix_a, num_a) = split_chrom_suffix(a);
+    let (prefix_b, num_b) = split_chrom_suffix(b);
 
-    let (prefix_a, num_a) = extract_parts(a);
-    let (prefix_b, num_b) = extract_parts(b);
-
-    // First compare prefixes
-    match prefix_a.cmp(&prefix_b) {
-        std::cmp::Ordering::Equal => {
-            // Prefixes are the same, compare numbers
-            match (num_a, num_b) {
-                (Some(n_a), Some(n_b)) => n_a.cmp(&n_b),
-                (Some(_), None) => std::cmp::Ordering::Less, // Numbers come before non-numbers
-                (None, Some(_)) => std::cmp::Ordering::Greater, // Numbers come before non-numbers
-                (None, None) => std::cmp::Ordering::Equal,   // Both have no numbers
-            }
-        }
+    match prefix_a.cmp(prefix_b) {
+        std::cmp::Ordering::Equal => match (num_a, num_b) {
+            (Some(n_a), Some(n_b)) => n_a.cmp(&n_b).then_with(|| a.cmp(b)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.cmp(b),
+        },
         other => other,
     }
 }

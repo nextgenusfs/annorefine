@@ -48,35 +48,42 @@ impl<W: Write> HintsWriter<W> {
         Ok(())
     }
 
-    /// Write a single hint to the GFF file
+    /// Write a single hint to the GFF file without temporary Vec/String allocations
     pub fn write_hint(&mut self, hint: &AugustusHint) -> Result<()> {
-        // Apply contig mapping if present
         let output_contig = self
             .contig_map
             .get(&hint.chromosome)
             .unwrap_or(&hint.chromosome);
 
-        // Build GFF line with potentially mapped contig name
-        let mut attributes = Vec::new();
         if hint.multiplicity > 1 {
-            attributes.push(format!("mult={}", hint.multiplicity));
+            writeln!(
+                self.writer,
+                "{}\tb2h\t{}\t{}\t{}\t{}\t{}\t.\tmult={};pri={};src={}",
+                output_contig,
+                hint.hint_type.as_str(),
+                hint.start,
+                hint.end,
+                hint.score,
+                hint.strand,
+                hint.multiplicity,
+                hint.priority,
+                hint.source
+            )?;
+        } else {
+            writeln!(
+                self.writer,
+                "{}\tb2h\t{}\t{}\t{}\t{}\t{}\t.\tpri={};src={}",
+                output_contig,
+                hint.hint_type.as_str(),
+                hint.start,
+                hint.end,
+                hint.score,
+                hint.strand,
+                hint.priority,
+                hint.source
+            )?;
         }
-        attributes.push(format!("pri={}", hint.priority));
-        attributes.push(format!("src={}", hint.source));
-        let attributes_str = attributes.join(";");
 
-        let gff_line = format!(
-            "{}\tb2h\t{}\t{}\t{}\t{}\t{}\t.\t{}",
-            output_contig,
-            hint.hint_type,
-            hint.start,
-            hint.end,
-            hint.score,
-            hint.strand,
-            attributes_str
-        );
-
-        writeln!(self.writer, "{}", gff_line)?;
         self.hints_written += 1;
         Ok(())
     }
@@ -91,13 +98,13 @@ impl<W: Write> HintsWriter<W> {
 
     /// Write hints grouped by type with sorting
     pub fn write_hints_sorted(&mut self, mut hints: Vec<AugustusHint>) -> Result<()> {
-        // Sort hints by chromosome, then by position, then by type
         hints.sort_by(|a, b| {
             a.chromosome
                 .cmp(&b.chromosome)
                 .then(a.start.cmp(&b.start))
                 .then(a.end.cmp(&b.end))
-                .then(a.hint_type.to_string().cmp(&b.hint_type.to_string()))
+                .then(a.hint_type.as_str().cmp(b.hint_type.as_str()))
+                .then(a.strand.cmp(&b.strand))
         });
 
         self.write_sorted_hints(hints)
@@ -109,23 +116,28 @@ impl<W: Write> HintsWriter<W> {
         mut hints: Vec<AugustusHint>,
         chromosome_order: &[String],
     ) -> Result<()> {
-        // Create chromosome order map for efficient lookup
-        let chr_order_map: std::collections::HashMap<String, usize> = chromosome_order
+        let chr_order_map: std::collections::HashMap<&str, usize> = chromosome_order
             .iter()
             .enumerate()
-            .map(|(i, chr)| (chr.clone(), i))
+            .map(|(i, chr)| (chr.as_str(), i))
             .collect();
 
-        // Sort hints by BAM header chromosome order, then by position, then by type
         hints.sort_by(|a, b| {
-            let a_chr_idx = chr_order_map.get(&a.chromosome).unwrap_or(&usize::MAX);
-            let b_chr_idx = chr_order_map.get(&b.chromosome).unwrap_or(&usize::MAX);
+            let a_chr_idx = chr_order_map
+                .get(a.chromosome.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let b_chr_idx = chr_order_map
+                .get(b.chromosome.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
 
             a_chr_idx
-                .cmp(b_chr_idx)
+                .cmp(&b_chr_idx)
                 .then(a.start.cmp(&b.start))
                 .then(a.end.cmp(&b.end))
-                .then(a.hint_type.to_string().cmp(&b.hint_type.to_string()))
+                .then(a.hint_type.as_str().cmp(b.hint_type.as_str()))
+                .then(a.strand.cmp(&b.strand))
         });
 
         self.write_sorted_hints(hints)
@@ -133,7 +145,6 @@ impl<W: Write> HintsWriter<W> {
 
     /// Internal method to write already sorted hints with type grouping
     fn write_sorted_hints(&mut self, hints: Vec<AugustusHint>) -> Result<()> {
-        // Write all hints without grouping comments
         for hint in &hints {
             self.write_hint(hint)?;
         }
@@ -149,11 +160,9 @@ impl<W: Write> HintsWriter<W> {
         max_coverage: u32,
     ) -> Result<()> {
         if max_coverage == 0 {
-            // No filtering
             return self.write_hints_sorted(hints);
         }
 
-        // Apply coverage filtering
         let filtered_hints = self.apply_coverage_filter(hints, max_coverage)?;
         self.write_hints_sorted(filtered_hints)
     }
@@ -166,58 +175,55 @@ impl<W: Write> HintsWriter<W> {
         chromosome_order: &[String],
     ) -> Result<()> {
         if max_coverage == 0 {
-            // No filtering
             return self.write_hints_sorted_by_chromosome_order(hints, chromosome_order);
         }
 
-        // Apply coverage filtering
         let filtered_hints = self.apply_coverage_filter(hints, max_coverage)?;
         self.write_hints_sorted_by_chromosome_order(filtered_hints, chromosome_order)
     }
 
-    /// Apply coverage filtering to limit hints in high-coverage regions
+    /// Apply exact sweep-line coverage filtering in O(N log N) time and O(max_coverage) memory.
     fn apply_coverage_filter(
         &self,
         hints: Vec<AugustusHint>,
         max_coverage: u32,
     ) -> Result<Vec<AugustusHint>> {
-        // Group hints by chromosome and position for coverage calculation
-        use std::collections::HashMap;
-
-        let mut position_counts: HashMap<(String, u64), u32> = HashMap::new();
-
-        // Count hints at each position
-        for hint in &hints {
-            for pos in hint.start..=hint.end {
-                let key = (hint.chromosome.clone(), pos);
-                *position_counts.entry(key).or_insert(0) += 1;
-            }
-        }
-
-        // Filter hints that would exceed coverage threshold
-        let mut filtered = Vec::new();
-        let mut current_coverage: HashMap<(String, u64), u32> = HashMap::new();
+        use std::cmp::Reverse;
+        use std::collections::{BinaryHeap, HashMap};
 
         let hints_len = hints.len();
+        let mut by_chr: HashMap<String, Vec<AugustusHint>> = HashMap::new();
         for hint in hints {
-            // Check if adding this hint would exceed coverage at any position
-            let mut would_exceed = false;
-            for pos in hint.start..=hint.end {
-                let key = (hint.chromosome.clone(), pos);
-                let current = current_coverage.get(&key).unwrap_or(&0);
-                if current >= &max_coverage {
-                    would_exceed = true;
-                    break;
-                }
-            }
+            by_chr
+                .entry(hint.chromosome.clone())
+                .or_default()
+                .push(hint);
+        }
 
-            if !would_exceed {
-                // Add this hint and update coverage
-                for pos in hint.start..=hint.end {
-                    let key = (hint.chromosome.clone(), pos);
-                    *current_coverage.entry(key).or_insert(0) += 1;
+        let mut filtered = Vec::new();
+        for (_, mut chr_hints) in by_chr {
+            // Prioritize earlier starts, then stronger support (multiplicity), then shorter spans.
+            chr_hints.sort_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then(b.multiplicity.cmp(&a.multiplicity))
+                    .then(a.end.cmp(&b.end))
+            });
+
+            let mut active_ends: BinaryHeap<Reverse<u64>> = BinaryHeap::new();
+            for hint in chr_hints {
+                while let Some(&Reverse(end)) = active_ends.peek() {
+                    if end < hint.start {
+                        active_ends.pop();
+                    } else {
+                        break;
+                    }
                 }
-                filtered.push(hint);
+
+                if (active_ends.len() as u32) < max_coverage {
+                    active_ends.push(Reverse(hint.end));
+                    filtered.push(hint);
+                }
             }
         }
 
@@ -236,7 +242,7 @@ impl<W: Write> HintsWriter<W> {
 
     /// Flush the writer
     pub fn flush(&mut self) -> Result<()> {
-        self.writer.flush().map_err(|e| AnnoRefineError::Io(e))?;
+        self.writer.flush().map_err(AnnoRefineError::Io)?;
         Ok(())
     }
 }
@@ -306,43 +312,34 @@ impl HintsStatistics {
 /// Utility functions for hint processing
 pub mod utils {
     use super::*;
+    use std::collections::HashMap;
 
-    /// Remove redundant hints (hints that are completely contained within others)
+    /// Remove redundant hints (hints that are completely contained within others) in O(N log N).
     pub fn remove_redundant_hints(hints: Vec<AugustusHint>) -> Vec<AugustusHint> {
-        let mut filtered: Vec<AugustusHint> = Vec::new();
         let hints_len = hints.len();
+        let mut groups: HashMap<(String, HintType, crate::types::Strand), Vec<AugustusHint>> =
+            HashMap::new();
 
-        // Sort by start position for efficient comparison
-        let mut sorted_hints = hints;
-        sorted_hints.sort_by_key(|h| (h.chromosome.clone(), h.start, h.end));
+        for hint in hints {
+            let key = (hint.chromosome.clone(), hint.hint_type, hint.strand);
+            groups.entry(key).or_default().push(hint);
+        }
 
-        for hint in sorted_hints {
-            let mut is_redundant = false;
+        let mut filtered: Vec<AugustusHint> = Vec::with_capacity(hints_len);
+        for (_, mut group_hints) in groups {
+            group_hints.sort_by(|a, b| {
+                a.start
+                    .cmp(&b.start)
+                    .then(b.end.cmp(&a.end))
+                    .then(b.multiplicity.cmp(&a.multiplicity))
+            });
 
-            // Check if this hint is contained within any existing hint
-            for existing in &filtered {
-                if existing.chromosome == hint.chromosome
-                    && existing.hint_type == hint.hint_type
-                    && existing.strand == hint.strand
-                    && existing.start <= hint.start
-                    && existing.end >= hint.end
-                {
-                    is_redundant = true;
-                    break;
+            let mut max_end: Option<u64> = None;
+            for hint in group_hints {
+                if max_end.is_none_or(|me| hint.end > me) {
+                    max_end = Some(hint.end);
+                    filtered.push(hint);
                 }
-            }
-
-            if !is_redundant {
-                // Remove any existing hints that are contained within this hint
-                filtered.retain(|existing| {
-                    !(existing.chromosome == hint.chromosome
-                        && existing.hint_type == hint.hint_type
-                        && existing.strand == hint.strand
-                        && hint.start <= existing.start
-                        && hint.end >= existing.end)
-                });
-
-                filtered.push(hint);
             }
         }
 
@@ -357,31 +354,29 @@ pub mod utils {
     /// Merge overlapping hints of the same type
     pub fn merge_overlapping_hints(hints: Vec<AugustusHint>) -> Vec<AugustusHint> {
         let mut merged = Vec::new();
-
-        // Group by chromosome, type, and strand
-        use std::collections::HashMap;
         let mut groups: HashMap<(String, HintType, crate::types::Strand), Vec<AugustusHint>> =
             HashMap::new();
 
         let hints_len = hints.len();
         for hint in hints {
             let key = (hint.chromosome.clone(), hint.hint_type, hint.strand);
-            groups.entry(key).or_insert_with(Vec::new).push(hint);
+            groups.entry(key).or_default().push(hint);
         }
 
         for (_, mut group_hints) in groups {
-            // Sort by start position
             group_hints.sort_by_key(|h| h.start);
 
-            let mut current_hint = group_hints[0].clone();
+            let mut iter = group_hints.into_iter();
+            let Some(mut current_hint) = iter.next() else {
+                continue;
+            };
 
-            for hint in group_hints.into_iter().skip(1) {
+            for hint in iter {
                 if hint.start <= current_hint.end + 1 {
-                    // Overlapping or adjacent - merge
                     current_hint.end = current_hint.end.max(hint.end);
-                    current_hint.multiplicity += hint.multiplicity;
+                    current_hint.multiplicity =
+                        current_hint.multiplicity.saturating_add(hint.multiplicity);
                 } else {
-                    // Non-overlapping - save current and start new
                     merged.push(current_hint);
                     current_hint = hint;
                 }

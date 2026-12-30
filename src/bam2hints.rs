@@ -3,13 +3,14 @@
 //! This module implements the core algorithms to convert BAM alignments into
 //! hints for Augustus gene prediction, similar to the original bam2hints tool.
 
+use crate::bam::{extract_num_hits, is_valid_primary_record};
 use crate::types::{
     AlignmentBlock, AnnoRefineError, AugustusHint, Bam2HintsConfig, FilteredBlock, HintType,
     Result, RnaSeqAlignment, Strand,
 };
 use log::{debug, warn};
-
-use std::collections::HashMap;
+use rust_htslib::bam;
+use std::collections::{HashMap, HashSet};
 
 /// Convert BAM alignments to Augustus hints
 pub struct Bam2HintsConverter {
@@ -36,15 +37,74 @@ impl Bam2HintsConverter {
         }
     }
 
-    /// Process a single RNA-seq alignment and generate hints
-    pub fn process_alignment(&mut self, alignment: &RnaSeqAlignment) -> Result<()> {
+    /// Process a raw `rust_htslib` BAM record directly without allocating CIGAR strings or read names.
+    /// Returns `Ok(true)` if at least one hint was generated for this record.
+    pub fn process_bam_record(
+        &mut self,
+        record: &bam::Record,
+        header: &bam::HeaderView,
+        chromosome_override: Option<&str>,
+    ) -> Result<bool> {
+        if !is_valid_primary_record(record) {
+            return Ok(false);
+        }
+
+        if record.mapq() < self.config.min_mapping_quality {
+            return Ok(false);
+        }
+
+        if self.config.filter_multimappers {
+            if let Some(num_hits) = extract_num_hits(record) {
+                if num_hits > 1 {
+                    return Ok(false);
+                }
+            }
+        }
+
+        let tid = record.tid();
+        if tid < 0 {
+            return Err(AnnoRefineError::BamParse("Invalid target ID".to_string()));
+        }
+
+        let start = record.pos() as u64 + 1;
+        let blocks = if let Some(cigar_view) = record.cigar_cached() {
+            extract_blocks_from_cigar(cigar_view.iter(), start)
+        } else {
+            let cigar_owned = record.cigar();
+            extract_blocks_from_cigar(cigar_owned.iter(), start)
+        };
+
+        if blocks.is_empty() {
+            return Ok(false);
+        }
+
+        let strand = if record.is_reverse() {
+            Strand::Reverse
+        } else {
+            Strand::Forward
+        };
+        let is_paired = record.is_paired();
+        let is_first_in_pair = record.is_first_in_template();
+        let hint_strand = self.determine_hint_strand_parts(strand, is_paired, is_first_in_pair);
+
+        if let Some(chr) = chromosome_override {
+            self.process_blocks(&blocks, chr, hint_strand)
+        } else {
+            let chr = String::from_utf8_lossy(header.tid2name(tid as u32));
+            self.process_blocks(&blocks, chr.as_ref(), hint_strand)
+        }
+    }
+
+    /// Process a single RNA-seq alignment and generate hints.
+    /// Returns `Ok(true)` if at least one hint was generated for this alignment.
+    pub fn process_alignment(&mut self, alignment: &RnaSeqAlignment) -> Result<bool> {
         // Filter by mapping quality
         if alignment.mapping_quality < self.config.min_mapping_quality {
             debug!(
                 "Dropping alignment {} - mapping quality {} below threshold {}",
                 alignment.read_name, alignment.mapping_quality, self.config.min_mapping_quality
             );
-            return Ok(());
+            return Ok(false);
         }
 
         // Filter multi-mapping reads if enabled
@@ -55,138 +115,91 @@ impl Bam2HintsConverter {
                         "Dropping alignment {} - multi-mapper with {} hits",
                         alignment.read_name, num_hits
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
             }
-        }
-
-        // Filter alignment based on library type and strand
-        if !self.should_process_alignment(alignment) {
-            return Ok(()); // Skip this alignment
         }
 
         // Parse CIGAR to extract alignment blocks (similar to PSL format)
         let blocks = self.parse_cigar_to_blocks(alignment)?;
-
         if blocks.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
-        // Check if alignment exceeds maximum gene length
-        let alignment_span = blocks.last().unwrap().target_start
-            + blocks.last().unwrap().length as u64
-            - blocks.first().unwrap().target_start;
-
-        if alignment_span > self.config.max_gene_len as u64 {
-            debug!(
-                "Dropping alignment {} - exceeds max gene length",
-                alignment.read_name
-            );
-            return Ok(());
-        }
-
-        // Filter blocks based on gap lengths and quality criteria
-        let filtered_blocks = self.filter_blocks(&blocks)?;
-
-        if filtered_blocks.is_empty() {
-            return Ok(());
-        }
-
-        // Determine the correct strand for hints based on library protocol
         let hint_strand = self.determine_hint_strand(alignment);
-
-        // Generate hints from filtered blocks
-        self.generate_hints_from_blocks(&filtered_blocks, &alignment.chromosome, hint_strand)?;
-
-        Ok(())
+        self.process_blocks(&blocks, &alignment.chromosome, hint_strand)
     }
 
-    /// Determine if an alignment should be processed based on library type and strand
-    fn should_process_alignment(&self, alignment: &RnaSeqAlignment) -> bool {
-        use crate::types::StrandBias;
+    fn process_blocks(
+        &mut self,
+        blocks: &[AlignmentBlock],
+        chromosome: &str,
+        hint_strand: Strand,
+    ) -> Result<bool> {
+        let first = blocks.first().unwrap();
+        let last = blocks.last().unwrap();
+        let alignment_span =
+            (last.target_start + last.length as u64).saturating_sub(first.target_start);
 
-        match self.config.strand_bias {
-            StrandBias::Unstranded => {
-                // For unstranded libraries, process all reads
-                true
-            }
-            StrandBias::ForwardStranded => {
-                // For FR libraries, process all reads (both mates contribute)
-                true
-            }
-            StrandBias::ReverseStranded => {
-                // For RF libraries, only process first-in-pair reads for strand specificity
-                // This is the standard approach for RF stranded RNA-seq
-                if alignment.is_paired {
-                    alignment.is_first_in_pair
-                } else {
-                    // Process single-end reads
-                    true
-                }
-            }
+        if alignment_span > self.config.max_gene_len as u64 {
+            return Ok(false);
         }
+
+        let filtered_blocks = self.filter_blocks(blocks)?;
+        if filtered_blocks.is_empty() {
+            return Ok(false);
+        }
+
+        self.generate_hints_from_blocks(&filtered_blocks, chromosome, hint_strand)
     }
 
     /// Determine the correct strand for hints based on library protocol and alignment strand
     fn determine_hint_strand(&self, alignment: &RnaSeqAlignment) -> Strand {
-        use crate::types::StrandBias;
-        use log::debug;
+        let hint_strand = self.determine_hint_strand_parts(
+            alignment.strand,
+            alignment.is_paired,
+            alignment.is_first_in_pair,
+        );
+        debug!(
+            "Strand determination: read={}, alignment={:?}, is_paired={}, is_first_in_pair={}, library={:?}, hint={:?}",
+            alignment.read_name,
+            alignment.strand,
+            alignment.is_paired,
+            alignment.is_first_in_pair,
+            self.config.strand_bias,
+            hint_strand
+        );
+        hint_strand
+    }
 
-        let hint_strand = match self.config.strand_bias {
-            StrandBias::Unstranded => {
-                // For unstranded libraries, hints should be strand-neutral
-                Strand::Unknown
-            }
+    #[inline]
+    fn determine_hint_strand_parts(
+        &self,
+        read_strand: Strand,
+        is_paired: bool,
+        is_first_in_pair: bool,
+    ) -> Strand {
+        use crate::types::StrandBias;
+
+        match self.config.strand_bias {
+            StrandBias::Unstranded => Strand::Unknown,
             StrandBias::ForwardStranded => {
-                // For FR libraries (fr-secondstrand):
-                // - First-in-pair reads align same direction as gene
-                // - Second-in-pair reads align opposite direction to gene
-                if alignment.is_paired {
-                    if alignment.is_first_in_pair {
-                        // First-in-pair: alignment strand = gene strand
-                        alignment.strand
-                    } else {
-                        // Second-in-pair: alignment strand is opposite to gene strand
-                        match alignment.strand {
-                            Strand::Forward => Strand::Reverse,
-                            Strand::Reverse => Strand::Forward,
-                            Strand::Unknown => Strand::Unknown,
-                        }
-                    }
+                // FR (fr-secondstrand): R1/SE is sense, R2 is antisense
+                if is_paired && !is_first_in_pair {
+                    read_strand.flip()
                 } else {
-                    // Single-end: alignment strand = gene strand
-                    alignment.strand
+                    read_strand
                 }
             }
             StrandBias::ReverseStranded => {
-                // For RF libraries (fr-firststrand):
-                // We only process first-in-pair reads, and their alignment strand is opposite to gene strand
-                if alignment.is_paired {
-                    // Should only be first-in-pair reads due to filtering in should_process_alignment
-                    debug_assert!(
-                        alignment.is_first_in_pair,
-                        "RF library should only process first-in-pair reads"
-                    );
-                    // First-in-pair: alignment strand is opposite to gene strand
-                    match alignment.strand {
-                        Strand::Forward => Strand::Reverse,
-                        Strand::Reverse => Strand::Forward,
-                        Strand::Unknown => Strand::Unknown,
-                    }
+                // RF (fr-firststrand): R1/SE is antisense, R2 is sense
+                if is_paired && !is_first_in_pair {
+                    read_strand
                 } else {
-                    // Single-end: alignment strand is opposite to gene strand
-                    match alignment.strand {
-                        Strand::Forward => Strand::Reverse,
-                        Strand::Reverse => Strand::Forward,
-                        Strand::Unknown => Strand::Unknown,
-                    }
+                    read_strand.flip()
                 }
             }
-        };
-
-        debug!("Strand determination: read={}, alignment={:?}, is_paired={}, is_first_in_pair={}, library={:?}, hint={:?}",
-               alignment.read_name, alignment.strand, alignment.is_paired, alignment.is_first_in_pair, self.config.strand_bias, hint_strand);
-        hint_strand
+        }
     }
 
     /// Parse CIGAR string to extract alignment blocks
@@ -195,51 +208,25 @@ impl Bam2HintsConverter {
         let mut query_offset = 1u64; // 1-based position in query
         let mut target_offset = alignment.start; // 1-based position in target
 
-        // Parse the CIGAR string manually since we have it as a string
         let cigar_ops = self.parse_cigar_string(&alignment.cigar)?;
 
         for (op_type, length) in cigar_ops {
+            if length == 0 {
+                continue;
+            }
             match op_type {
                 'M' | 'X' | '=' => {
-                    // Match/mismatch - this is an aligned block
-                    if let Some(last_block) = blocks.last_mut() {
-                        // Check if we can extend the previous block
-                        if last_block.target_start + last_block.length as u64 == target_offset
-                            && last_block.query_start + last_block.length as u64 == query_offset
-                        {
-                            // Extend existing block
-                            last_block.length += length;
-                        } else {
-                            // Create new block
-                            blocks.push(AlignmentBlock {
-                                length,
-                                query_start: query_offset,
-                                target_start: target_offset,
-                            });
-                        }
-                    } else {
-                        // First block
-                        blocks.push(AlignmentBlock {
-                            length,
-                            query_start: query_offset,
-                            target_start: target_offset,
-                        });
-                    }
-
+                    push_or_extend_block(&mut blocks, length, query_offset, target_offset);
                     query_offset += length as u64;
                     target_offset += length as u64;
                 }
                 'D' | 'N' => {
-                    // Deletion or RefSkip (intron) - advance target position only
                     target_offset += length as u64;
                 }
                 'I' => {
-                    // Insertion - advance query position only
                     query_offset += length as u64;
                 }
-                'H' | 'S' | 'P' => {
-                    // Hard clip, soft clip, padding - ignore
-                }
+                'H' | 'S' | 'P' => {}
                 _ => {
                     warn!("Unknown CIGAR operation: {}", op_type);
                 }
@@ -249,22 +236,25 @@ impl Bam2HintsConverter {
         Ok(blocks)
     }
 
-    /// Parse CIGAR string into operations
+    /// Parse CIGAR string into operations without per-operation String allocations
     fn parse_cigar_string(&self, cigar: &str) -> Result<Vec<(char, u32)>> {
         let mut operations = Vec::new();
-        let mut current_number = String::new();
+        let mut current_number: u32 = 0;
+        let mut has_digits = false;
 
         for ch in cigar.chars() {
-            if ch.is_ascii_digit() {
-                current_number.push(ch);
-            } else {
-                if !current_number.is_empty() {
-                    let length = current_number.parse::<u32>().map_err(|e| {
-                        AnnoRefineError::BamParse(format!("Invalid CIGAR length: {}", e))
+            if let Some(digit) = ch.to_digit(10) {
+                current_number = current_number
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(digit))
+                    .ok_or_else(|| {
+                        AnnoRefineError::BamParse(format!("CIGAR length overflow in '{}'", cigar))
                     })?;
-                    operations.push((ch, length));
-                    current_number.clear();
-                }
+                has_digits = true;
+            } else if has_digits {
+                operations.push((ch, current_number));
+                current_number = 0;
+                has_digits = false;
             }
         }
 
@@ -273,59 +263,53 @@ impl Bam2HintsConverter {
 
     /// Filter alignment blocks based on gap lengths and quality criteria
     fn filter_blocks(&self, blocks: &[AlignmentBlock]) -> Result<Vec<FilteredBlock>> {
-        let mut filtered = Vec::new();
+        let mut filtered: Vec<FilteredBlock> = Vec::new();
+        let min_intron_len = self.config.min_intron_len as u64;
+        let max_intron_len = self.config.max_intron_len as u64;
+        let max_gap_len = self.config.max_gap_len as u64;
+        let max_query_gap_len = self.config.max_query_gap_len as u64;
 
         for (i, block) in blocks.iter().enumerate() {
-            let gap_len = if i == 0 {
-                self.config.min_intron_len as u64 // First block, use minimum intron length
+            if block.length == 0 {
+                continue;
+            }
+
+            let gap_len = if filtered.is_empty() {
+                min_intron_len
             } else {
-                // Calculate gap to previous block
-                let prev_block = &blocks[i - 1];
-                let prev_end = prev_block.target_start + prev_block.length as u64 - 1;
+                let prev_end = filtered.last().unwrap().end;
+                if block.target_start <= prev_end {
+                    return Ok(Vec::new());
+                }
                 block.target_start - prev_end - 1
             };
 
             let block_start = block.target_start;
             let block_end = block.target_start + block.length as u64 - 1;
 
-            // Decide based on gap length
-            if gap_len >= self.config.min_intron_len as u64
-                && gap_len <= self.config.max_intron_len as u64
-            {
-                // Gap represents an intron, add new block
-                let following_intron_ok = if i < blocks.len() - 1 {
-                    // Check query gap length for next block
-                    let next_block = &blocks[i + 1];
-                    let query_gap =
-                        next_block.query_start - (block.query_start + block.length as u64);
-                    query_gap <= self.config.max_query_gap_len as u64
-                } else {
-                    false
-                };
+            let next_query_gap_ok = if i + 1 < blocks.len() {
+                let next_block = &blocks[i + 1];
+                let query_gap = next_block
+                    .query_start
+                    .saturating_sub(block.query_start + block.length as u64);
+                query_gap <= max_query_gap_len
+            } else {
+                false
+            };
 
+            if gap_len >= min_intron_len && gap_len <= max_intron_len {
                 filtered.push(FilteredBlock {
                     start: block_start,
                     end: block_end,
-                    following_intron_ok,
+                    following_intron_ok: next_query_gap_ok,
                 });
-            } else if gap_len <= self.config.max_gap_len as u64 && !filtered.is_empty() {
-                // Gap represents a deletion, expand previous block
+            } else if gap_len <= max_gap_len && !filtered.is_empty() {
                 if let Some(last_block) = filtered.last_mut() {
                     last_block.end = block_end;
-
-                    // Update following_intron_ok
-                    if i < blocks.len() - 1 {
-                        let next_block = &blocks[i + 1];
-                        let query_gap =
-                            next_block.query_start - (block.query_start + block.length as u64);
-                        last_block.following_intron_ok =
-                            query_gap <= self.config.max_query_gap_len as u64;
-                    } else {
-                        last_block.following_intron_ok = false;
-                    }
+                    last_block.following_intron_ok = next_query_gap_ok;
                 }
-            } else if gap_len > self.config.max_intron_len as u64 {
-                // Gap is too long, drop alignment
+            } else {
+                // Gap is either ambiguous (max_gap_len < gap_len < min_intron_len) or > max_intron_len
                 return Ok(Vec::new());
             }
         }
@@ -333,38 +317,59 @@ impl Bam2HintsConverter {
         Ok(filtered)
     }
 
-    /// Generate hints from filtered blocks
+    #[inline]
+    fn intron_transition_ok(&self, blocks: &[FilteredBlock], i: usize) -> bool {
+        let block = &blocks[i];
+        if !block.following_intron_ok || i + 1 >= blocks.len() {
+            return false;
+        }
+        let next = &blocks[i + 1];
+        if next.start == 0 || next.start <= block.end + 1 || next.end < next.start {
+            return false;
+        }
+        let is_interior_pair = blocks.len() > 2 && i < blocks.len() - 2;
+        is_interior_pair || (next.end - next.start + 1 >= self.config.min_end_block_len as u64)
+    }
+
+    /// Generate hints from filtered blocks.
+    /// Returns `Ok(true)` if at least one hint was generated.
     fn generate_hints_from_blocks(
         &mut self,
         blocks: &[FilteredBlock],
         chromosome: &str,
         strand: Strand,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut generated = false;
+        let cutoff = self.config.exonpart_cutoff as u64;
+        let min_end = self.config.min_end_block_len as u64;
+
         for (i, block) in blocks.iter().enumerate() {
+            let block_len = block.end.saturating_sub(block.start) + 1;
+
             if i == 0 {
-                // First block of alignment
-                if blocks.len() == 1 && !self.config.introns_only {
-                    // Single-block alignment - only exonpart hint
-                    if block.end - block.start + 1 >= 2 * self.config.exonpart_cutoff as u64 {
-                        let hint = AugustusHint::new(
-                            chromosome.to_string(),
-                            block.start + self.config.exonpart_cutoff as u64,
-                            block.end - self.config.exonpart_cutoff as u64,
-                            HintType::Exonpart,
-                            strand,
-                            self.config.source.clone(),
-                            self.config.priority,
-                        );
-                        self.hint_lists.exonpart_hints.push(hint);
+                if blocks.len() == 1 {
+                    if !self.config.introns_only && block_len > 2 * cutoff {
+                        let hint_start = block.start + cutoff;
+                        let hint_end = block.end - cutoff;
+                        if hint_start <= hint_end {
+                            let hint = AugustusHint::new(
+                                chromosome.to_string(),
+                                hint_start,
+                                hint_end,
+                                HintType::Exonpart,
+                                strand,
+                                self.config.source.clone(),
+                                self.config.priority,
+                            )
+                            .with_score(self.config.score);
+                            self.hint_lists.exonpart_hints.push(hint);
+                            generated = true;
+                        }
                     }
-                } else if block.end - block.start + 1 >= self.config.min_end_block_len as u64 {
-                    // First block of multi-block alignment with minimum length
-                    if !self.config.introns_only
-                        && block.end - block.start + 1 >= 2 * self.config.exonpart_cutoff as u64
-                    {
-                        // Exonpart hint
-                        let hint_start = block.start + self.config.exonpart_cutoff as u64;
-                        if hint_start < block.end {
+                } else if block_len >= min_end {
+                    if !self.config.introns_only && block_len > 2 * cutoff {
+                        let hint_start = block.start + cutoff;
+                        if hint_start <= block.end {
                             let hint = AugustusHint::new(
                                 chromosome.to_string(),
                                 hint_start,
@@ -373,33 +378,14 @@ impl Bam2HintsConverter {
                                 strand,
                                 self.config.source.clone(),
                                 self.config.priority,
-                            );
+                            )
+                            .with_score(self.config.score);
                             self.hint_lists.exonpart_hints.push(hint);
+                            generated = true;
                         }
                     }
 
-                    // Generate splice site hints if enabled
-                    if self.config.splice_sites_on
-                        && !self.config.introns_only
-                        && i < blocks.len() - 1
-                    {
-                        self.add_splice_site_hints(
-                            chromosome,
-                            block.end,
-                            blocks[i + 1].start,
-                            strand,
-                        );
-                    }
-
-                    // Generate intron hint if conditions are met
-                    if block.following_intron_ok
-                        && i + 1 < blocks.len()
-                        && (blocks.len() > 2 && i < blocks.len() - 2
-                            || (blocks[i + 1].end >= blocks[i + 1].start
-                                && blocks[i + 1].end - blocks[i + 1].start + 1
-                                    >= self.config.min_end_block_len as u64))
-                        && blocks[i + 1].start > 0
-                    {
+                    if self.intron_transition_ok(blocks, i) {
                         let hint = AugustusHint::new(
                             chromosome.to_string(),
                             block.end + 1,
@@ -408,17 +394,25 @@ impl Bam2HintsConverter {
                             strand,
                             self.config.source.clone(),
                             self.config.priority,
-                        );
+                        )
+                        .with_score(self.config.score);
                         self.hint_lists.intron_hints.push(hint);
+                        generated = true;
+
+                        if self.config.splice_sites_on && !self.config.introns_only {
+                            self.add_splice_site_hints(
+                                chromosome,
+                                block.end,
+                                blocks[i + 1].start,
+                                strand,
+                            );
+                        }
                     }
                 }
-            } else if i == blocks.len() - 1 && !self.config.introns_only {
-                // Last block of multi-block alignment
-                if block.end - block.start + 1 >= self.config.min_end_block_len as u64
-                    && block.end - block.start + 1 >= 2 * self.config.exonpart_cutoff as u64
-                {
-                    let hint_end = block.end - self.config.exonpart_cutoff as u64;
-                    if hint_end > block.start {
+            } else if i == blocks.len() - 1 {
+                if !self.config.introns_only && block_len >= min_end && block_len > 2 * cutoff {
+                    let hint_end = block.end - cutoff;
+                    if hint_end >= block.start {
                         let hint = AugustusHint::new(
                             chromosome.to_string(),
                             block.start,
@@ -427,12 +421,13 @@ impl Bam2HintsConverter {
                             strand,
                             self.config.source.clone(),
                             self.config.priority,
-                        );
+                        )
+                        .with_score(self.config.score);
                         self.hint_lists.exonpart_hints.push(hint);
+                        generated = true;
                     }
                 }
             } else {
-                // Inner block of alignment
                 if !self.config.introns_only {
                     let hint = AugustusHint::new(
                         chromosome.to_string(),
@@ -442,19 +437,13 @@ impl Bam2HintsConverter {
                         strand,
                         self.config.source.clone(),
                         self.config.priority,
-                    );
+                    )
+                    .with_score(self.config.score);
                     self.hint_lists.exon_hints.push(hint);
+                    generated = true;
                 }
 
-                // Generate intron hint if conditions are met
-                if block.following_intron_ok
-                    && i + 1 < blocks.len()
-                    && (blocks.len() > 2 && i < blocks.len() - 2
-                        || (blocks[i + 1].end >= blocks[i + 1].start
-                            && blocks[i + 1].end - blocks[i + 1].start + 1
-                                >= self.config.min_end_block_len as u64))
-                    && blocks[i + 1].start > 0
-                {
+                if self.intron_transition_ok(blocks, i) {
                     let hint = AugustusHint::new(
                         chromosome.to_string(),
                         block.end + 1,
@@ -463,10 +452,11 @@ impl Bam2HintsConverter {
                         strand,
                         self.config.source.clone(),
                         self.config.priority,
-                    );
+                    )
+                    .with_score(self.config.score);
                     self.hint_lists.intron_hints.push(hint);
+                    generated = true;
 
-                    // Generate splice site hints if enabled
                     if self.config.splice_sites_on && !self.config.introns_only {
                         self.add_splice_site_hints(
                             chromosome,
@@ -479,39 +469,48 @@ impl Bam2HintsConverter {
             }
         }
 
-        Ok(())
+        Ok(generated)
     }
 
-    /// Add splice site hints for donor and acceptor sites
+    /// Add splice site hints for donor and acceptor sites (accounting for strand orientation).
     fn add_splice_site_hints(
         &mut self,
         chromosome: &str,
-        donor_end: u64,
-        acceptor_start: u64,
+        left_exon_end: u64,
+        right_exon_start: u64,
         strand: Strand,
     ) {
-        // Donor splice site (end of exon + 1)
+        let intron_start = left_exon_end + 1;
+        let intron_end = right_exon_start - 1;
+        let (dss_pos, ass_pos) = if strand == Strand::Reverse {
+            // Reverse strand: transcription runs right-to-left
+            (intron_end, intron_start)
+        } else {
+            (intron_start, intron_end)
+        };
+
         let dss_hint = AugustusHint::new(
             chromosome.to_string(),
-            donor_end + 1,
-            donor_end + 1,
+            dss_pos,
+            dss_pos,
             HintType::DSS,
             strand,
             self.config.source.clone(),
             self.config.priority,
-        );
+        )
+        .with_score(self.config.score);
         self.hint_lists.dss_hints.push(dss_hint);
 
-        // Acceptor splice site (start of exon - 1)
         let ass_hint = AugustusHint::new(
             chromosome.to_string(),
-            acceptor_start - 1,
-            acceptor_start - 1,
+            ass_pos,
+            ass_pos,
             HintType::ASS,
             strand,
             self.config.source.clone(),
             self.config.priority,
-        );
+        )
+        .with_score(self.config.score);
         self.hint_lists.ass_hints.push(ass_hint);
     }
 
@@ -519,100 +518,60 @@ impl Bam2HintsConverter {
     pub fn get_hints(&mut self) -> Vec<AugustusHint> {
         let mut all_hints = Vec::new();
 
-        // Process intron hints with multiplicity compression first
         let intron_hints = if !self.config.no_multiplicity {
             self.compress_intron_hints()
         } else {
-            self.hint_lists.intron_hints.drain(..).collect()
+            std::mem::take(&mut self.hint_lists.intron_hints)
         };
 
-        // Process other hint types with deduplication and reclassification
         let mut other_hints = if !self.config.no_multiplicity {
             self.compress_other_hints()
         } else {
             let mut hints = Vec::new();
-            hints.extend(self.hint_lists.exonpart_hints.drain(..));
-            hints.extend(self.hint_lists.exon_hints.drain(..));
-            hints.extend(self.hint_lists.dss_hints.drain(..));
-            hints.extend(self.hint_lists.ass_hints.drain(..));
+            hints.append(&mut self.hint_lists.exonpart_hints);
+            hints.append(&mut self.hint_lists.exon_hints);
+            hints.append(&mut self.hint_lists.dss_hints);
+            hints.append(&mut self.hint_lists.ass_hints);
             hints
         };
 
-        // Reclassify exonpart hints that are flanked by introns as exon hints
         self.reclassify_internal_exons(&mut other_hints, &intron_hints);
 
-        // Combine all hints
         all_hints.extend(intron_hints);
         all_hints.extend(other_hints);
 
         all_hints
     }
 
-    /// Reclassify exonpart hints that are flanked by introns as exon hints
+    /// Reclassify exonpart hints that are flanked by introns as exon hints in O(E + I).
     fn reclassify_internal_exons(
         &self,
-        other_hints: &mut Vec<AugustusHint>,
+        other_hints: &mut [AugustusHint],
         intron_hints: &[AugustusHint],
     ) {
-        // Group introns by chromosome and strand for efficient lookup
-        use std::collections::HashMap;
-        let mut intron_map: HashMap<(String, Strand), Vec<(u64, u64)>> = HashMap::new();
+        let mut intron_bounds: HashMap<(String, Strand), (HashSet<u64>, HashSet<u64>)> =
+            HashMap::new();
 
         for intron in intron_hints {
-            let key = (intron.chromosome.clone(), intron.strand);
-            intron_map
-                .entry(key)
-                .or_insert_with(Vec::new)
-                .push((intron.start, intron.end));
+            let entry = intron_bounds
+                .entry((intron.chromosome.clone(), intron.strand))
+                .or_default();
+            entry.0.insert(intron.end);
+            entry.1.insert(intron.start);
         }
 
-        // Sort intron coordinates for each chromosome/strand
-        for intervals in intron_map.values_mut() {
-            intervals.sort_by_key(|&(start, _)| start);
-        }
-
-        // Reclassify exonpart hints
         for hint in other_hints.iter_mut() {
-            if hint.hint_type == HintType::Exonpart {
+            if hint.hint_type == HintType::Exonpart && hint.start > 0 {
                 let key = (hint.chromosome.clone(), hint.strand);
-                if let Some(introns) = intron_map.get(&key) {
-                    // Check if this exonpart is flanked by introns
-                    let is_internal = self.is_flanked_by_introns(hint.start, hint.end, introns);
-                    if is_internal {
+                if let Some((intron_ends, intron_starts)) = intron_bounds.get(&key) {
+                    if intron_ends.contains(&(hint.start - 1))
+                        && intron_starts.contains(&(hint.end + 1))
+                    {
                         hint.hint_type = HintType::Exon;
                     }
                 }
             }
         }
-    }
-
-    /// Check if a region is flanked by introns (indicating it's an internal exon)
-    fn is_flanked_by_introns(
-        &self,
-        exon_start: u64,
-        exon_end: u64,
-        introns: &[(u64, u64)],
-    ) -> bool {
-        let mut has_upstream_intron = false;
-        let mut has_downstream_intron = false;
-
-        for &(intron_start, intron_end) in introns {
-            // Check for upstream intron (intron ends just before exon starts)
-            if intron_end + 1 == exon_start {
-                has_upstream_intron = true;
-            }
-            // Check for downstream intron (intron starts just after exon ends)
-            if intron_start == exon_end + 1 {
-                has_downstream_intron = true;
-            }
-
-            // Early exit if both found
-            if has_upstream_intron && has_downstream_intron {
-                return true;
-            }
-        }
-
-        has_upstream_intron && has_downstream_intron
     }
 
     /// Compress identical intron hints by counting multiplicity
@@ -621,83 +580,68 @@ impl Bam2HintsConverter {
         use crate::types::StrandBias;
 
         match self.config.strand_bias {
-            StrandBias::Unstranded => {
-                // For unstranded libraries, merge strand-specific introns into strand-neutral hints
-                self.compress_intron_hints_strand_neutral()
-            }
+            StrandBias::Unstranded => self.compress_intron_hints_strand_neutral(),
             StrandBias::ForwardStranded | StrandBias::ReverseStranded => {
-                // For stranded libraries, keep strand information and filter appropriately
                 self.compress_intron_hints_strand_specific()
             }
         }
     }
 
-    /// Compress intron hints keeping strand information (original behavior)
+    /// Compress intron hints keeping strand information
     fn compress_intron_hints_strand_specific(&mut self) -> Vec<AugustusHint> {
         let mut intron_counts: HashMap<(String, u64, u64, Strand), u32> = HashMap::new();
 
-        // Count occurrences of identical intron hints
-        for hint in &self.hint_lists.intron_hints {
-            let key = (hint.chromosome.clone(), hint.start, hint.end, hint.strand);
+        for hint in self.hint_lists.intron_hints.drain(..) {
+            let key = (hint.chromosome, hint.start, hint.end, hint.strand);
             *intron_counts.entry(key).or_insert(0) += 1;
         }
 
-        // Create compressed hints with deterministic ordering
-        let mut compressed = Vec::new();
-        let mut sorted_keys: Vec<_> = intron_counts.keys().collect();
-        sorted_keys.sort_by(|a, b| {
-            // Sort by chromosome, start, end, then strand (Forward before Reverse)
+        let mut sorted_entries: Vec<_> = intron_counts.into_iter().collect();
+        sorted_entries.sort_by(|(a, _), (b, _)| {
             a.0.cmp(&b.0)
                 .then(a.1.cmp(&b.1))
                 .then(a.2.cmp(&b.2))
                 .then(a.3.cmp(&b.3))
         });
 
-        for key in sorted_keys {
-            let count = intron_counts[key];
-            let hint = AugustusHint::intron_hint(
-                key.0.clone(),
-                key.1,
-                key.2,
-                key.3,
-                self.config.source.clone(),
-                self.config.priority,
-                count,
-            );
-            compressed.push(hint);
-        }
-
-        compressed
+        sorted_entries
+            .into_iter()
+            .map(|((chr, start, end, strand), count)| {
+                AugustusHint::intron_hint(
+                    chr,
+                    start,
+                    end,
+                    strand,
+                    self.config.source.clone(),
+                    self.config.priority,
+                    count,
+                )
+                .with_score(self.config.score)
+            })
+            .collect()
     }
 
     /// Compress other hint types (exonpart, exon, dss, ass) with multiplicity counting
     fn compress_other_hints(&mut self) -> Vec<AugustusHint> {
         let mut all_other_hints = Vec::new();
 
-        // Process exonpart hints with consolidation and multiplicity
-        let consolidated_exonparts = self.consolidate_exonpart_hints_with_multiplicity();
-        all_other_hints.extend(consolidated_exonparts);
+        all_other_hints.extend(self.consolidate_exonpart_hints_with_multiplicity());
+        all_other_hints.extend(self.compress_exon_hints_with_multiplicity());
+        all_other_hints.extend(Self::compress_splice_site_hints_static(
+            &mut self.hint_lists.dss_hints,
+            &self.config,
+        ));
+        all_other_hints.extend(Self::compress_splice_site_hints_static(
+            &mut self.hint_lists.ass_hints,
+            &self.config,
+        ));
 
-        // Process exon hints with multiplicity counting
-        let compressed_exons = self.compress_exon_hints_with_multiplicity();
-        all_other_hints.extend(compressed_exons);
-
-        // Process splice site hints with multiplicity counting
-        let compressed_dss =
-            Self::compress_splice_site_hints_static(&mut self.hint_lists.dss_hints, &self.config);
-        all_other_hints.extend(compressed_dss);
-
-        let compressed_ass =
-            Self::compress_splice_site_hints_static(&mut self.hint_lists.ass_hints, &self.config);
-        all_other_hints.extend(compressed_ass);
-
-        // Sort for deterministic output
         all_other_hints.sort_by(|a, b| {
             a.chromosome
                 .cmp(&b.chromosome)
                 .then(a.start.cmp(&b.start))
                 .then(a.end.cmp(&b.end))
-                .then(a.hint_type.to_string().cmp(&b.hint_type.to_string()))
+                .then(a.hint_type.as_str().cmp(b.hint_type.as_str()))
                 .then(a.strand.cmp(&b.strand))
         });
 
@@ -706,33 +650,30 @@ impl Bam2HintsConverter {
 
     /// Compress exon hints with multiplicity counting
     fn compress_exon_hints_with_multiplicity(&mut self) -> Vec<AugustusHint> {
-        use std::collections::HashMap;
-
         let mut exon_counts: HashMap<(String, u64, u64, Strand), u32> = HashMap::new();
 
-        // Count occurrences of each exon
         for hint in self.hint_lists.exon_hints.drain(..) {
             let key = (hint.chromosome, hint.start, hint.end, hint.strand);
             *exon_counts.entry(key).or_insert(0) += 1;
         }
 
-        // Create compressed hints with multiplicity
-        let mut compressed = Vec::new();
-        for ((chromosome, start, end, strand), count) in exon_counts {
-            let mut hint = AugustusHint::new(
-                chromosome,
-                start,
-                end,
-                HintType::Exon,
-                strand,
-                self.config.source.clone(),
-                self.config.priority,
-            );
-            hint.multiplicity = count;
-            compressed.push(hint);
-        }
-
-        compressed
+        exon_counts
+            .into_iter()
+            .map(|((chromosome, start, end, strand), count)| {
+                let mut hint = AugustusHint::new(
+                    chromosome,
+                    start,
+                    end,
+                    HintType::Exon,
+                    strand,
+                    self.config.source.clone(),
+                    self.config.priority,
+                )
+                .with_score(self.config.score);
+                hint.multiplicity = count;
+                hint
+            })
+            .collect()
     }
 
     /// Compress splice site hints with multiplicity counting
@@ -740,11 +681,8 @@ impl Bam2HintsConverter {
         hints: &mut Vec<AugustusHint>,
         config: &Bam2HintsConfig,
     ) -> Vec<AugustusHint> {
-        use std::collections::HashMap;
-
         let mut site_counts: HashMap<(String, u64, u64, HintType, Strand), u32> = HashMap::new();
 
-        // Count occurrences of each splice site
         for hint in hints.drain(..) {
             let key = (
                 hint.chromosome,
@@ -756,77 +694,56 @@ impl Bam2HintsConverter {
             *site_counts.entry(key).or_insert(0) += 1;
         }
 
-        // Create compressed hints with multiplicity
-        let mut compressed = Vec::new();
-        for ((chromosome, start, end, hint_type, strand), count) in site_counts {
-            let mut hint = AugustusHint::new(
-                chromosome,
-                start,
-                end,
-                hint_type,
-                strand,
-                config.source.clone(),
-                config.priority,
-            );
-            hint.multiplicity = count;
-            compressed.push(hint);
-        }
-
-        compressed
+        site_counts
+            .into_iter()
+            .map(|((chromosome, start, end, hint_type, strand), count)| {
+                let mut hint = AugustusHint::new(
+                    chromosome,
+                    start,
+                    end,
+                    hint_type,
+                    strand,
+                    config.source.clone(),
+                    config.priority,
+                )
+                .with_score(config.score);
+                hint.multiplicity = count;
+                hint
+            })
+            .collect()
     }
 
     /// Consolidate exonpart hints with multiplicity - merge overlapping intervals and count support
     fn consolidate_exonpart_hints_with_multiplicity(&mut self) -> Vec<AugustusHint> {
-        let exonpart_hints = self.hint_lists.exonpart_hints.drain(..).collect::<Vec<_>>();
+        let exonpart_hints = std::mem::take(&mut self.hint_lists.exonpart_hints);
 
         if exonpart_hints.is_empty() {
             return Vec::new();
         }
 
-        // Group by chromosome and strand
-        use std::collections::HashMap;
         let mut groups: HashMap<(String, Strand), Vec<AugustusHint>> = HashMap::new();
 
         for hint in exonpart_hints {
             let key = (hint.chromosome.clone(), hint.strand);
-            groups.entry(key).or_insert_with(Vec::new).push(hint);
+            groups.entry(key).or_default().push(hint);
         }
 
         let mut consolidated = Vec::new();
 
-        for ((chromosome, strand), mut hints) in groups {
-            // Sort by start position
+        for ((_chromosome, _strand), mut hints) in groups {
             hints.sort_by_key(|h| h.start);
 
-            let mut merged = Vec::new();
+            let mut merged: Vec<AugustusHint> = Vec::new();
 
             for hint in hints {
-                if merged.is_empty() {
-                    merged.push(hint);
-                } else {
-                    let last_idx = merged.len() - 1;
-                    let last = &merged[last_idx];
-
-                    // Check if current hint overlaps with the last merged hint
+                if let Some(last) = merged.last_mut() {
                     if hint.start <= last.end + 1 {
-                        // Merge by extending the end coordinate and adding multiplicity
-                        let new_end = std::cmp::max(last.end, hint.end);
-                        let mut merged_hint = AugustusHint::new(
-                            chromosome.clone(),
-                            last.start,
-                            new_end,
-                            HintType::Exonpart,
-                            strand,
-                            last.source.clone(),
-                            last.priority,
-                        );
-                        merged_hint.multiplicity = last.multiplicity + hint.multiplicity;
-                        merged[last_idx] = merged_hint;
-                    } else {
-                        // No overlap, add as new hint
-                        merged.push(hint);
+                        last.end = last.end.max(hint.end);
+                        last.multiplicity = last.multiplicity.saturating_add(hint.multiplicity);
+                        continue;
                     }
                 }
+                merged.push(hint);
             }
 
             consolidated.extend(merged);
@@ -839,41 +756,90 @@ impl Bam2HintsConverter {
     fn compress_intron_hints_strand_neutral(&mut self) -> Vec<AugustusHint> {
         let mut intron_counts: HashMap<(String, u64, u64), u32> = HashMap::new();
 
-        // Count occurrences of intron hints, ignoring strand
-        for hint in &self.hint_lists.intron_hints {
-            let key = (hint.chromosome.clone(), hint.start, hint.end);
+        for hint in self.hint_lists.intron_hints.drain(..) {
+            let key = (hint.chromosome, hint.start, hint.end);
             *intron_counts.entry(key).or_insert(0) += 1;
         }
 
-        // Create compressed hints with strand set to Unknown (strand-neutral)
-        let mut compressed = Vec::new();
-        let mut sorted_keys: Vec<_> = intron_counts.keys().collect();
-        sorted_keys.sort_by(|a, b| {
-            // Sort by chromosome, start, end
-            a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
-        });
+        let mut sorted_entries: Vec<_> = intron_counts.into_iter().collect();
+        sorted_entries
+            .sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-        for key in sorted_keys {
-            let count = intron_counts[key];
-            let hint = AugustusHint::intron_hint(
-                key.0.clone(),
-                key.1,
-                key.2,
-                Strand::Unknown, // Strand-neutral for merged introns
-                self.config.source.clone(),
-                self.config.priority,
-                count,
-            );
-            compressed.push(hint);
-        }
-
-        compressed
+        sorted_entries
+            .into_iter()
+            .map(|((chr, start, end), count)| {
+                AugustusHint::intron_hint(
+                    chr,
+                    start,
+                    end,
+                    Strand::Unknown,
+                    self.config.source.clone(),
+                    self.config.priority,
+                    count,
+                )
+                .with_score(self.config.score)
+            })
+            .collect()
     }
 
     /// Clear all hint lists
     pub fn clear(&mut self) {
         self.hint_lists = HintLists::default();
     }
+}
+
+#[inline]
+fn push_or_extend_block(
+    blocks: &mut Vec<AlignmentBlock>,
+    length: u32,
+    query_offset: u64,
+    target_offset: u64,
+) {
+    if let Some(last_block) = blocks.last_mut() {
+        if last_block.target_start + last_block.length as u64 == target_offset
+            && last_block.query_start + last_block.length as u64 == query_offset
+        {
+            last_block.length += length;
+            return;
+        }
+    }
+    blocks.push(AlignmentBlock {
+        length,
+        query_start: query_offset,
+        target_start: target_offset,
+    });
+}
+
+fn extract_blocks_from_cigar<'a>(
+    cigar_iter: impl Iterator<Item = &'a bam::record::Cigar>,
+    alignment_start: u64,
+) -> Vec<AlignmentBlock> {
+    let mut blocks: Vec<AlignmentBlock> = Vec::new();
+    let mut query_offset = 1u64;
+    let mut target_offset = alignment_start;
+
+    for op in cigar_iter {
+        match *op {
+            bam::record::Cigar::Match(len)
+            | bam::record::Cigar::Equal(len)
+            | bam::record::Cigar::Diff(len)
+                if len > 0 =>
+            {
+                push_or_extend_block(&mut blocks, len, query_offset, target_offset);
+                query_offset += len as u64;
+                target_offset += len as u64;
+            }
+            bam::record::Cigar::Del(len) | bam::record::Cigar::RefSkip(len) => {
+                target_offset += len as u64;
+            }
+            bam::record::Cigar::Ins(len) => {
+                query_offset += len as u64;
+            }
+            _ => {}
+        }
+    }
+
+    blocks
 }
 
 #[cfg(test)]

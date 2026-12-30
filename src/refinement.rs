@@ -1,25 +1,56 @@
 //! Gene model refinement using RNA-seq evidence
 
-use crate::bam::BamReader;
-use crate::types::{
-    AlignmentCluster, AnnoRefineError, Exon, GeneModel, Genome, GenomicInterval, RefinementConfig,
-    Result, SpliceJunction, Strand, StrandBias, Transcript,
-};
-
+use crate::bam::{library_type_from_strand_bias, BamReader};
 use crate::logging::{log_gene_model_changes, log_splice_junction_refinement, log_utr_extension};
+use crate::translation::{validate_cds, GeneticCode};
+use crate::types::{
+    reverse_complement_str, AlignmentCluster, AnnoRefineError, CdsRegion, Exon, GeneModel, Genome,
+    GenomicInterval, LibraryType, RefinementConfig, Result, SpliceJunction, Strand, StrandBias,
+    Transcript,
+};
 
 use log::{debug, info, warn};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+const MIN_CHANGE_LENGTH: u64 = 5;
+const MAX_LOW_COVERAGE_GAP: usize = 2;
+
 /// Main refinement engine
 pub struct RefinementEngine {
     config: RefinementConfig,
+    /// Optional mapping from GFF3/FASTA contig names to BAM contig names.
+    contig_map: HashMap<String, String>,
 }
 
 impl RefinementEngine {
     pub fn new(config: RefinementConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            contig_map: HashMap::new(),
+        }
+    }
+
+    /// Create a refinement engine with a GFF3/FASTA -> BAM contig name mapping.
+    pub fn with_contig_map(config: RefinementConfig, contig_map: HashMap<String, String>) -> Self {
+        Self { config, contig_map }
+    }
+
+    #[inline]
+    fn bam_contig<'a>(&'a self, gff_contig: &'a str) -> &'a str {
+        self.contig_map
+            .get(gff_contig)
+            .map(String::as_str)
+            .unwrap_or(gff_contig)
+    }
+
+    #[inline]
+    fn effective_library_type(&self, strand_bias: StrandBias) -> LibraryType {
+        if self.config.library_type != LibraryType::Auto {
+            self.config.library_type
+        } else {
+            library_type_from_strand_bias(strand_bias)
+        }
     }
 
     /// Refine a collection of gene models using RNA-seq evidence
@@ -50,6 +81,8 @@ impl RefinementEngine {
             gene_models.len()
         );
 
+        let effective_lib = self.effective_library_type(strand_bias);
+
         // Group genes by chromosome for parallel processing
         let mut genes_by_chromosome: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, gene_model) in gene_models.iter().enumerate() {
@@ -60,13 +93,11 @@ impl RefinementEngine {
         }
 
         info!(
-            "Processing {} chromosomes in parallel",
-            genes_by_chromosome.len()
+            "Processing {} chromosomes in parallel (library type: {})",
+            genes_by_chromosome.len(),
+            effective_lib
         );
 
-        // Note: We collect summaries from each thread instead of using shared state
-
-        // Process each chromosome in parallel
         let chromosome_results: Result<Vec<_>> = genes_by_chromosome
             .par_iter()
             .map(|(chromosome, gene_indices)| {
@@ -76,32 +107,28 @@ impl RefinementEngine {
                     chromosome,
                     bam_file_path,
                     genome,
-                    strand_bias,
+                    effective_lib,
                 )
             })
             .collect();
 
-        // Collect results and update gene models
         let chromosome_results = chromosome_results?;
         let mut final_summary = RefinementSummary::new();
 
         for (refined_genes, chrom_summary) in chromosome_results {
-            // Update the original gene models with refined versions
             for (original_index, refined_gene) in refined_genes {
                 gene_models[original_index] = refined_gene;
             }
             final_summary.merge(chrom_summary);
         }
 
-        // 6. Novel gene detection (if enabled)
         if self.config.enable_novel_gene_detection {
-            info!("Step 5: Detecting novel genes from RNA-seq evidence");
-            let novel_genes = self.detect_novel_genes(gene_models, bam_file_path, genome)?;
+            info!("Detecting novel genes from RNA-seq evidence");
+            let novel_genes =
+                self.detect_novel_genes(gene_models, bam_file_path, genome, effective_lib)?;
 
             if !novel_genes.is_empty() {
                 info!("Detected {} novel gene candidates", novel_genes.len());
-
-                // Add novel genes to the gene models list
                 for novel_gene in novel_genes {
                     gene_models.push(novel_gene);
                     final_summary.novel_genes_detected += 1;
@@ -121,55 +148,7 @@ impl RefinementEngine {
         Ok(final_summary)
     }
 
-    /// Refine genes on a single chromosome
-    #[allow(dead_code)]
-    fn refine_genes_on_chromosome(
-        &self,
-        gene_models: &[GeneModel],
-        gene_indices: &[usize],
-        chromosome: &str,
-        bam_file_path: &std::path::Path,
-        genome: &Genome,
-    ) -> Result<(Vec<(usize, GeneModel)>, RefinementSummary)> {
-        debug!(
-            "Processing chromosome {} with {} genes",
-            chromosome,
-            gene_indices.len()
-        );
-
-        // Create a separate BAM reader for this thread
-        let mut bam_reader = BamReader::new(bam_file_path)?;
-        let mut summary = RefinementSummary::new();
-        let mut refined_genes = Vec::new();
-
-        // Process each gene on this chromosome
-        for &gene_index in gene_indices {
-            // Work with a mutable copy
-            let mut gene_model = gene_models[gene_index].clone();
-
-            match self.refine_single_gene(&mut gene_model, &mut bam_reader, genome) {
-                Ok(gene_summary) => {
-                    summary.merge(gene_summary);
-                    summary.genes_processed += 1;
-
-                    // Store the refined gene model with its original index
-                    refined_genes.push((gene_index, gene_model));
-                }
-                Err(e) => {
-                    warn!("Failed to refine gene {}: {}", gene_model.id, e);
-                    summary.genes_failed += 1;
-
-                    // Keep the original gene model if refinement failed
-                    refined_genes.push((gene_index, gene_model));
-                }
-            }
-        }
-
-        debug!("Completed chromosome {} processing", chromosome);
-        Ok((refined_genes, summary))
-    }
-
-    /// Refine genes on a single chromosome with strand bias information
+    /// Refine genes on a single chromosome using the resolved library type
     fn refine_genes_on_chromosome_with_strand_bias(
         &self,
         gene_models: &[GeneModel],
@@ -177,33 +156,31 @@ impl RefinementEngine {
         chromosome: &str,
         bam_file_path: &std::path::Path,
         genome: &Genome,
-        strand_bias: StrandBias,
+        effective_library_type: LibraryType,
     ) -> Result<(Vec<(usize, GeneModel)>, RefinementSummary)> {
         debug!(
-            "Processing chromosome {} with {} genes (strand bias: {})",
+            "Processing chromosome {} with {} genes (library: {})",
             chromosome,
             gene_indices.len(),
-            strand_bias
+            effective_library_type
         );
 
-        // Create a separate BAM reader for this thread
         let mut bam_reader = BamReader::new(bam_file_path)?;
         let mut summary = RefinementSummary::new();
-        let mut refined_genes = Vec::new();
+        let mut refined_genes = Vec::with_capacity(gene_indices.len());
 
-        // Process each gene on this chromosome
         for &gene_index in gene_indices {
-            // Work with a mutable copy
             let mut gene_model = gene_models[gene_index].clone();
 
-            match self.refine_single_gene_with_strand_bias(
+            match self.refine_single_gene(
                 &mut gene_model,
                 &mut bam_reader,
                 genome,
-                strand_bias,
+                effective_library_type,
             ) {
                 Ok(gene_summary) => {
                     summary.merge(gene_summary);
+                    summary.genes_processed += 1;
                     refined_genes.push((gene_index, gene_model));
                 }
                 Err(e) => {
@@ -211,9 +188,8 @@ impl RefinementEngine {
                         "Failed to refine gene {} on chromosome {}: {}",
                         gene_model.id, chromosome, e
                     );
-
-                    // Keep the original gene model if refinement failed
-                    refined_genes.push((gene_index, gene_model));
+                    summary.genes_failed += 1;
+                    refined_genes.push((gene_index, gene_models[gene_index].clone()));
                 }
             }
         }
@@ -222,35 +198,43 @@ impl RefinementEngine {
         Ok((refined_genes, summary))
     }
 
-    /// Refine a single gene model
-    #[allow(dead_code)]
+    /// Refine a single gene model using a single-pass BAM evidence query
     fn refine_single_gene(
         &self,
         gene_model: &mut GeneModel,
         bam_reader: &mut BamReader,
         genome: &Genome,
+        effective_library_type: LibraryType,
     ) -> Result<RefinementSummary> {
-        debug!("Refining gene: {}", gene_model.id);
+        debug!(
+            "Refining gene: {} (library: {})",
+            gene_model.id, effective_library_type
+        );
 
         let mut summary = RefinementSummary::new();
+        let bam_chrom = self.bam_contig(&gene_model.chromosome);
 
-        // Get RNA-seq evidence for the gene region
+        let chrom_len = genome
+            .get_sequence(&gene_model.chromosome)
+            .map(|s| s.sequence.len() as u64)
+            .or_else(|| bam_reader.get_chromosome_length(bam_chrom).ok())
+            .unwrap_or(u64::MAX);
+
         let gene_interval = gene_model.interval();
-        let extended_interval = self.extend_interval_for_analysis(&gene_interval);
+        let extended_interval = self.extend_interval_for_analysis(&gene_interval, chrom_len);
 
-        let splice_junctions = bam_reader.get_splice_junctions_in_region_with_library_type(
-            &extended_interval,
-            self.config.library_type,
-        )?;
-        let coverage = bam_reader.get_coverage_in_region_with_library_type(
-            &extended_interval,
-            self.config.library_type,
-        )?;
+        // Fetch splice junctions and exonic coverage in ONE BAM pass using the mapped BAM contig.
+        let bam_interval = GenomicInterval {
+            chromosome: bam_chrom.to_string(),
+            start: extended_interval.start,
+            end: extended_interval.end,
+            strand: extended_interval.strand,
+        };
+        let (splice_junctions, coverage) = bam_reader
+            .get_evidence_in_region_with_library_type(&bam_interval, effective_library_type)?;
 
-        // Track if any transcript has structural changes
         let mut gene_has_structural_changes = false;
 
-        // Refine each transcript
         for transcript in &mut gene_model.transcripts {
             let transcript_summary = self.refine_transcript(
                 transcript,
@@ -260,10 +244,9 @@ impl RefinementEngine {
                 genome,
                 &gene_model.chromosome,
                 gene_model.strand,
-                &gene_model.id, // Pass gene ID for logging
+                &gene_model.id,
             )?;
 
-            // Check if this transcript had structural changes
             if transcript_summary.transcripts_with_structure_changes > 0 {
                 gene_has_structural_changes = true;
             }
@@ -271,85 +254,18 @@ impl RefinementEngine {
             summary.merge(transcript_summary);
         }
 
-        // Mark gene if any transcript had structural changes
         if gene_has_structural_changes {
             gene_model.has_structural_changes = true;
             debug!("Gene {} marked as having structural changes", gene_model.id);
         }
 
-        // Update gene boundaries based on refined transcripts
         gene_model.update_boundaries();
 
         Ok(summary)
     }
 
-    /// Refine a single gene model with strand bias information
-    fn refine_single_gene_with_strand_bias(
-        &self,
-        gene_model: &mut GeneModel,
-        bam_reader: &mut BamReader,
-        genome: &Genome,
-        strand_bias: StrandBias,
-    ) -> Result<RefinementSummary> {
-        debug!(
-            "Refining gene: {} (strand bias: {})",
-            gene_model.id, strand_bias
-        );
-
-        let mut summary = RefinementSummary::new();
-
-        // Get RNA-seq evidence for the gene region
-        let gene_interval = gene_model.interval();
-        let extended_interval = self.extend_interval_for_analysis(&gene_interval);
-
-        let splice_junctions = bam_reader.get_splice_junctions_in_region_with_library_type(
-            &extended_interval,
-            self.config.library_type,
-        )?;
-        let coverage = bam_reader.get_coverage_in_region_with_library_type(
-            &extended_interval,
-            self.config.library_type,
-        )?;
-
-        // Track if any transcript has structural changes
-        let mut gene_has_structural_changes = false;
-
-        // Refine each transcript
-        for transcript in &mut gene_model.transcripts {
-            let transcript_summary = self.refine_transcript_with_strand_bias(
-                transcript,
-                &splice_junctions,
-                &coverage,
-                &extended_interval,
-                genome,
-                &gene_model.chromosome,
-                gene_model.strand,
-                &gene_model.id, // Pass gene ID for logging
-                strand_bias,
-            )?;
-
-            // Check if this transcript had structural changes
-            if transcript_summary.transcripts_with_structure_changes > 0 {
-                gene_has_structural_changes = true;
-            }
-
-            summary.merge(transcript_summary);
-        }
-
-        // Mark gene if any transcript had structural changes
-        if gene_has_structural_changes {
-            gene_model.has_structural_changes = true;
-            debug!("Gene {} marked as having structural changes", gene_model.id);
-        }
-
-        // Update gene boundaries based on refined transcripts
-        gene_model.update_boundaries();
-
-        Ok(summary)
-    }
-
-    /// Refine a single transcript
-    #[allow(dead_code)]
+    /// Refine a single transcript (splice junctions, UTR trimming/extension, and CDS safety check)
+    #[allow(clippy::too_many_arguments)]
     fn refine_transcript(
         &self,
         transcript: &mut Transcript,
@@ -362,195 +278,193 @@ impl RefinementEngine {
         gene_id: &str,
     ) -> Result<RefinementSummary> {
         let mut summary = RefinementSummary::new();
+        let original_transcript = transcript.clone();
+        let genetic_code = GeneticCode::standard();
+        let original_cds_valid = !original_transcript.cds_regions.is_empty()
+            && cds_regions_within_exons(
+                &original_transcript.cds_regions,
+                &original_transcript.exons,
+            )
+            && validate_cds(
+                &original_transcript,
+                genome,
+                chromosome,
+                strand,
+                &genetic_code,
+            )
+            .map(|r| r.is_valid)
+            .unwrap_or(false);
 
-        // Store original transcript for CDS validation
-        let _original_transcript = transcript.clone();
+        // 1. Refine internal exon/intron boundaries using the best validated splice junction
+        let mut structure_changed = self.refine_exon_structure(
+            transcript,
+            splice_junctions,
+            gene_id,
+            chromosome,
+            strand,
+            genome,
+        )?;
 
-        // 1. Refine intron/exon structure based on splice junctions
-        let structure_changed =
-            self.refine_exon_structure(transcript, splice_junctions, gene_id, genome)?;
-
-        // 2. Refine UTRs based on coverage with splice junction awareness (includes trimming)
-        let (utr_changes, utr_trimming) = self.refine_utrs_with_splice_junctions(
+        // 2. Refine UTRs (safe trimming outside CDS + simple coverage extension + junction extension)
+        let utr_result = self.refine_utrs_with_splice_junctions(
             transcript,
             splice_junctions,
             coverage,
             region,
             gene_id,
+            chromosome,
             strand,
-        )?;
-
-        // 3. Re-predict CDS in the extended gene model
-        // This may result in the same CDS, longer CDS, or completely different CDS
-        let cds_changed = if structure_changed
-            || utr_changes.five_prime_extended
-            || utr_changes.three_prime_extended
-        {
-            self.re_predict_cds(transcript, genome, chromosome, strand, gene_id)?
-        } else {
-            false
-        };
-
-        // Update summary
-        if structure_changed {
-            summary.transcripts_with_structure_changes += 1;
-        }
-        if utr_changes.five_prime_extended {
-            summary.transcripts_with_5utr_extension += 1;
-        }
-        if utr_changes.three_prime_extended {
-            summary.transcripts_with_3utr_extension += 1;
-        }
-        if utr_trimming.five_prime_trimmed {
-            summary.transcripts_with_5utr_trimming += 1;
-        }
-        if utr_trimming.three_prime_trimmed {
-            summary.transcripts_with_3utr_trimming += 1;
-        }
-        if cds_changed {
-            debug!("CDS re-predicted for transcript {}", transcript.id);
-        }
-
-        // Update transcript boundaries
-        transcript.update_boundaries();
-
-        Ok(summary)
-    }
-
-    /// Refine a single transcript with strand bias information
-    fn refine_transcript_with_strand_bias(
-        &self,
-        transcript: &mut Transcript,
-        splice_junctions: &[SpliceJunction],
-        coverage: &[u32],
-        region: &GenomicInterval,
-        genome: &Genome,
-        chromosome: &str,
-        strand: Strand,
-        gene_id: &str,
-        strand_bias: StrandBias,
-    ) -> Result<RefinementSummary> {
-        let mut summary = RefinementSummary::new();
-
-        // Store original transcript for CDS validation
-        let _original_transcript = transcript.clone();
-
-        // Filter splice junctions based on strand bias if data is stranded
-        let filtered_splice_junctions =
-            self.filter_splice_junctions_by_strand(splice_junctions, strand, strand_bias);
-
-        // 1. Refine intron/exon structure based on strand-filtered splice junctions
-        let structure_changed = self.refine_exon_structure_with_strand_bias(
-            transcript,
-            &filtered_splice_junctions,
-            gene_id,
             genome,
-            strand,
-            strand_bias,
         )?;
 
-        // 2. Refine UTRs based on coverage with splice junction awareness (includes trimming)
-        let (utr_changes, utr_trimming) = self.refine_utrs_with_splice_junctions(
-            transcript,
-            &filtered_splice_junctions,
-            coverage,
-            region,
-            gene_id,
-            strand,
-        )?;
+        let mut five_prime_extended = utr_result.five_prime_extended;
+        let mut three_prime_extended = utr_result.three_prime_extended;
+        let mut five_prime_trimmed = utr_result.five_prime_trimmed;
+        let mut three_prime_trimmed = utr_result.three_prime_trimmed;
 
-        // 3. Re-predict CDS in the extended gene model
-        // This may result in the same CDS, longer CDS, or completely different CDS
-        let cds_changed = if structure_changed
-            || utr_changes.five_prime_extended
-            || utr_changes.three_prime_extended
-        {
-            self.re_predict_cds(transcript, genome, chromosome, strand, gene_id)?
-        } else {
-            false
-        };
+        // 3. Conservatively preserve valid CDS during pure UTR refinement; re-predict only when
+        //    structure changed or the original CDS was missing/invalid.
+        let mut cds_changed = false;
+        let needs_cds_check = structure_changed
+            || (!original_cds_valid
+                && !original_transcript.cds_regions.is_empty()
+                && (five_prime_extended || three_prime_extended));
 
-        // Update summary
-        if structure_changed {
+        if needs_cds_check {
+            if structure_changed && original_cds_valid {
+                // Keep original CDS if still intact and valid after the splice shift
+                let still_valid =
+                    cds_regions_within_exons(&transcript.cds_regions, &transcript.exons)
+                        && validate_cds(transcript, genome, chromosome, strand, &genetic_code)
+                            .map(|r| r.is_valid)
+                            .unwrap_or(false);
+                if !still_valid {
+                    let repredicted =
+                        self.re_predict_cds(transcript, genome, chromosome, strand, gene_id)?;
+                    if repredicted {
+                        cds_changed = true;
+                    } else {
+                        // Do not break a previously valid coding model: revert transcript
+                        warn!(
+                            "Reverting splice junction update for transcript {} (gene {}) because no valid complete CDS remained",
+                            transcript.id, gene_id
+                        );
+                        *transcript = original_transcript;
+                        structure_changed = false;
+                        five_prime_extended = false;
+                        three_prime_extended = false;
+                        five_prime_trimmed = false;
+                        three_prime_trimmed = false;
+                    }
+                }
+            } else {
+                cds_changed =
+                    self.re_predict_cds(transcript, genome, chromosome, strand, gene_id)?;
+            }
+        }
+
+        if structure_changed || cds_changed {
             summary.transcripts_with_structure_changes += 1;
         }
-        if utr_changes.five_prime_extended {
+        if five_prime_extended {
             summary.transcripts_with_5utr_extension += 1;
         }
-        if utr_changes.three_prime_extended {
+        if three_prime_extended {
             summary.transcripts_with_3utr_extension += 1;
         }
-        if utr_trimming.five_prime_trimmed {
+        if five_prime_trimmed {
             summary.transcripts_with_5utr_trimming += 1;
         }
-        if utr_trimming.three_prime_trimmed {
+        if three_prime_trimmed {
             summary.transcripts_with_3utr_trimming += 1;
         }
         if cds_changed {
-            summary.transcripts_with_structure_changes += 1; // CDS changes are structural changes
             debug!("CDS re-predicted for transcript {}", transcript.id);
         }
 
-        // Update transcript boundaries
         transcript.update_boundaries();
 
         Ok(summary)
     }
 
-    /// Refine exon structure based on splice junction evidence
+    /// Refine exon structure based on splice junction evidence (picking highest-support validated junction)
     fn refine_exon_structure(
         &self,
         transcript: &mut Transcript,
         splice_junctions: &[SpliceJunction],
         gene_id: &str,
+        chromosome: &str,
+        gene_strand: Strand,
         genome: &Genome,
     ) -> Result<bool> {
         if transcript.exons.len() < 2 {
-            return Ok(false); // Single exon transcripts don't have splice junctions
+            return Ok(false);
         }
 
         let mut structure_changed = false;
+        let current_junctions = transcript.get_splice_junctions(gene_strand);
 
-        // Get current splice junctions from transcript
-        let current_junctions = transcript.get_splice_junctions(Strand::Forward); // Strand will be corrected
+        for (i, current_junction) in current_junctions.iter().enumerate() {
+            let current_support = splice_junctions
+                .iter()
+                .filter(|j| {
+                    j.donor_pos == current_junction.donor_pos
+                        && j.acceptor_pos == current_junction.acceptor_pos
+                })
+                .map(|j| j.support_count)
+                .sum::<u32>();
 
-        // Find well-supported splice junctions that could improve the model
-        let mut supported_junctions = Vec::new();
-        for junction in splice_junctions {
-            if junction.support_count >= self.config.min_splice_support {
-                supported_junctions.push(junction.clone());
+            let mut best_candidate: Option<(&SpliceJunction, i64)> = None;
+
+            for candidate in splice_junctions {
+                if candidate.support_count < self.config.min_splice_support {
+                    continue;
+                }
+                if !self.junctions_are_compatible(current_junction, candidate) {
+                    continue;
+                }
+                if candidate.donor_pos == current_junction.donor_pos
+                    && candidate.acceptor_pos == current_junction.acceptor_pos
+                {
+                    continue;
+                }
+                if candidate.support_count <= current_support {
+                    continue;
+                }
+                if self.config.validate_splice_sites
+                    && !validate_splice_sites(
+                        candidate.donor_pos,
+                        candidate.acceptor_pos,
+                        gene_strand,
+                        chromosome,
+                        genome,
+                    )
+                {
+                    debug!(
+                        "Skipping junction update for transcript {} - invalid splice sites",
+                        transcript.id
+                    );
+                    continue;
+                }
+
+                let shift = (candidate.donor_pos as i64 - current_junction.donor_pos as i64).abs()
+                    + (candidate.acceptor_pos as i64 - current_junction.acceptor_pos as i64).abs();
+
+                let replace = match best_candidate {
+                    None => true,
+                    Some((prev, prev_shift)) => {
+                        candidate.support_count > prev.support_count
+                            || (candidate.support_count == prev.support_count && shift < prev_shift)
+                    }
+                };
+                if replace {
+                    best_candidate = Some((candidate, shift));
+                }
             }
-        }
 
-        // For each current junction, check if there's better evidence nearby
-        for i in 0..current_junctions.len() {
-            let current_junction = &current_junctions[i];
-
-            // Look for nearby supported junctions
-            for supported in &supported_junctions {
-                if self.junctions_are_compatible(current_junction, supported) {
-                    // Validate splice sites before updating (if enabled)
-                    if self.config.validate_splice_sites
-                        && !self.validate_splice_junction(supported, genome)
-                    {
-                        debug!(
-                            "Skipping junction update for transcript {} - invalid splice sites",
-                            transcript.id
-                        );
-                        continue;
-                    }
-
-                    // Update exon boundaries if the junction is different
-                    if current_junction.donor_pos != supported.donor_pos
-                        || current_junction.acceptor_pos != supported.acceptor_pos
-                    {
-                        self.update_exon_boundaries(transcript, i, supported, gene_id)?;
-                        structure_changed = true;
-                        debug!(
-                            "Updated splice junction for transcript {} with validated splice sites",
-                            transcript.id
-                        );
-                    }
+            if let Some((best, _)) = best_candidate {
+                if self.update_exon_boundaries(transcript, i, best, gene_id)? {
+                    structure_changed = true;
                 }
             }
         }
@@ -560,74 +474,49 @@ impl RefinementEngine {
 
     /// Check if two splice junctions are compatible (close enough to be the same)
     fn junctions_are_compatible(&self, j1: &SpliceJunction, j2: &SpliceJunction) -> bool {
-        let max_distance = 10; // Allow up to 10bp difference
+        let max_distance = 10;
 
         (j1.donor_pos as i64 - j2.donor_pos as i64).abs() <= max_distance
             && (j1.acceptor_pos as i64 - j2.acceptor_pos as i64).abs() <= max_distance
     }
 
-    /// Validate splice junction with splice site motif checking
-    fn validate_splice_junction(&self, junction: &SpliceJunction, genome: &Genome) -> bool {
-        validate_splice_sites(
-            junction.donor_pos,
-            junction.acceptor_pos,
-            junction.strand,
-            &junction.chromosome,
-            genome,
-        )
-    }
-
-    /// Update exon boundaries based on a new splice junction
+    /// Update exon boundaries based on a new splice junction; returns `true` only if modified.
     fn update_exon_boundaries(
         &self,
         transcript: &mut Transcript,
         junction_index: usize,
         new_junction: &SpliceJunction,
         gene_id: &str,
-    ) -> Result<()> {
-        if junction_index >= transcript.exons.len() - 1 {
+    ) -> Result<bool> {
+        if junction_index + 1 >= transcript.exons.len() {
             return Err(AnnoRefineError::Refinement(
                 "Junction index out of bounds".to_string(),
             ));
         }
 
-        // Validate that the new junction makes sense
-        if new_junction.donor_pos >= new_junction.acceptor_pos {
-            return Err(AnnoRefineError::Refinement(format!(
-                "Invalid splice junction: donor_pos ({}) >= acceptor_pos ({})",
-                new_junction.donor_pos, new_junction.acceptor_pos
-            )));
+        if new_junction.donor_pos + 1 >= new_junction.acceptor_pos {
+            return Ok(false);
         }
 
-        // Validate that the new boundaries won't create invalid exons
         let upstream_exon = &transcript.exons[junction_index];
         let downstream_exon = &transcript.exons[junction_index + 1];
 
-        // Check that the new end position for upstream exon is valid
-        if upstream_exon.start > new_junction.donor_pos {
-            debug!("Skipping junction update: would create invalid upstream exon (start {} > new end {})",
-                   upstream_exon.start, new_junction.donor_pos);
-            return Ok(()); // Skip this update rather than create invalid exon
+        if upstream_exon.start > new_junction.donor_pos
+            || new_junction.acceptor_pos > downstream_exon.end
+        {
+            debug!(
+                "Skipping junction update for {}: would create invalid exon coordinates",
+                transcript.id
+            );
+            return Ok(false);
         }
 
-        // Check that the new start position for downstream exon is valid
-        if new_junction.acceptor_pos > downstream_exon.end {
-            debug!("Skipping junction update: would create invalid downstream exon (new start {} > end {})",
-                   new_junction.acceptor_pos, downstream_exon.end);
-            return Ok(()); // Skip this update rather than create invalid exon
-        }
-
-        // Store original positions for logging
         let original_donor = transcript.exons[junction_index].end;
         let original_acceptor = transcript.exons[junction_index + 1].start;
 
-        // Update the end of the upstream exon
         transcript.exons[junction_index].end = new_junction.donor_pos;
-
-        // Update the start of the downstream exon
         transcript.exons[junction_index + 1].start = new_junction.acceptor_pos;
 
-        // Log the change
         log_splice_junction_refinement(
             gene_id,
             &transcript.id,
@@ -639,202 +528,147 @@ impl RefinementEngine {
             new_junction.support_count,
         );
 
-        debug!(
-            "Updated exon boundaries for transcript {}: exon {} end -> {}, exon {} start -> {}",
-            transcript.id,
-            junction_index + 1,
-            new_junction.donor_pos,
-            junction_index + 2,
-            new_junction.acceptor_pos
-        );
-
-        Ok(())
+        Ok(true)
     }
 
-    /// Calculate dynamic coverage threshold based on existing exon coverage
+    /// Calculate dynamic coverage threshold based on existing exon coverage (using `u64` sums).
+    /// Returns `(threshold, has_exon_coverage)`.
     fn calculate_dynamic_coverage_threshold(
         &self,
         transcript: &Transcript,
         coverage: &[u32],
         region: &GenomicInterval,
-    ) -> Result<u32> {
-        if transcript.exons.is_empty() {
-            return Ok(self.config.min_coverage);
+    ) -> Result<(u32, bool)> {
+        if transcript.exons.is_empty() || coverage.is_empty() {
+            return Ok((self.config.min_coverage, false));
         }
 
-        let mut exon_coverages = Vec::new();
+        let mut exon_averages: Vec<u64> = Vec::new();
 
-        // Calculate average coverage for each exon
         for exon in &transcript.exons {
-            // Skip exons that are outside our coverage region
             if exon.end < region.start || exon.start > region.end {
                 continue;
             }
 
-            let exon_start_offset = if exon.start >= region.start {
-                (exon.start - region.start) as usize
-            } else {
-                0
-            };
+            let exon_start_offset = exon.start.saturating_sub(region.start) as usize;
+            let exon_end_offset = ((exon.end.saturating_sub(region.start)) as usize)
+                .min(coverage.len().saturating_sub(1));
 
-            let exon_end_offset = if exon.end <= region.end {
-                (exon.end - region.start) as usize
-            } else {
-                coverage.len().saturating_sub(1)
-            };
-
-            if exon_start_offset < coverage.len()
-                && exon_end_offset < coverage.len()
-                && exon_start_offset <= exon_end_offset
-            {
-                let exon_coverage: u32 = coverage[exon_start_offset..=exon_end_offset]
-                    .iter()
-                    .sum::<u32>()
-                    / (exon_end_offset - exon_start_offset + 1) as u32;
-
-                if exon_coverage > 0 {
-                    exon_coverages.push(exon_coverage);
+            if exon_start_offset <= exon_end_offset && exon_end_offset < coverage.len() {
+                let slice = &coverage[exon_start_offset..=exon_end_offset];
+                let sum: u64 = slice.iter().map(|&c| c as u64).sum();
+                let avg = sum / slice.len() as u64;
+                if avg > 0 {
+                    exon_averages.push(avg);
                 }
             }
         }
 
-        if exon_coverages.is_empty() {
+        if exon_averages.is_empty() {
             debug!(
                 "No exon coverage data available for transcript {}, using default threshold",
                 transcript.id
             );
-            return Ok(self.config.min_coverage);
+            return Ok((self.config.min_coverage, false));
         }
 
-        // Calculate average coverage across all exons
-        let average_exon_coverage =
-            exon_coverages.iter().sum::<u32>() / exon_coverages.len() as u32;
-
-        // Use 10% lower than average, but not less than the configured minimum
+        let avg_exon_coverage: u64 = exon_averages.iter().sum::<u64>() / exon_averages.len() as u64;
         let dynamic_threshold =
-            ((average_exon_coverage as f64 * 0.9) as u32).max(self.config.min_coverage);
+            ((avg_exon_coverage as f64 * 0.9) as u64).max(self.config.min_coverage as u64);
+        let threshold = dynamic_threshold.min(u32::MAX as u64) as u32;
 
         debug!(
             "Transcript {}: average exon coverage = {}, dynamic threshold = {}",
-            transcript.id, average_exon_coverage, dynamic_threshold
+            transcript.id, avg_exon_coverage, threshold
         );
 
-        Ok(dynamic_threshold)
+        Ok((threshold, true))
     }
 
-    /// Extend and trim UTRs based on coverage evidence with splice junction awareness
+    /// Extend and trim UTRs based on coverage evidence (strictly protecting CDS during trimming)
     fn refine_utrs(
         &self,
         transcript: &mut Transcript,
         coverage: &[u32],
         region: &GenomicInterval,
+        strand: Strand,
         gene_id: &str,
-    ) -> Result<UtrRefinementResult> {
-        let mut result = UtrRefinementResult {
-            five_prime_extended: false,
-            three_prime_extended: false,
-            five_prime_trimmed: false,
-            three_prime_trimmed: false,
-        };
+    ) -> Result<(UtrRefinementResult, u32)> {
+        let mut result = UtrRefinementResult::default();
 
         if transcript.exons.is_empty() {
-            return Ok(result);
+            return Ok((result, self.config.min_coverage));
         }
 
-        // Calculate dynamic coverage threshold based on existing exons
-        let dynamic_threshold =
+        let (dynamic_threshold, has_exon_coverage) =
             self.calculate_dynamic_coverage_threshold(transcript, coverage, region)?;
 
-        // Determine transcript orientation
-        let is_forward = region.strand == Strand::Forward;
-        const MIN_CHANGE_LENGTH: u64 = 5; // Minimum length for both extensions and trims
+        let is_forward = strand == Strand::Forward;
 
-        // First, check if existing UTRs should be trimmed based on lack of coverage support
-        let five_prime_trim = self.find_utr_trim_needed(
-            transcript,
-            coverage,
-            region,
-            dynamic_threshold,
-            is_forward,
-            true, // is_five_prime
-        )?;
+        // 5' end
+        let five_prime_trim = if has_exon_coverage {
+            self.find_utr_trim_needed(
+                transcript,
+                coverage,
+                region,
+                dynamic_threshold,
+                is_forward,
+                true,
+            )?
+        } else {
+            0
+        };
 
-        // Apply 5' UTR trimming if needed
         if five_prime_trim >= MIN_CHANGE_LENGTH {
             self.apply_five_prime_trim(transcript, five_prime_trim, is_forward, gene_id)?;
             result.five_prime_trimmed = true;
-            debug!(
-                "Trimmed 5' UTR for transcript {} by {} bp due to insufficient coverage (threshold {})",
-                transcript.id, five_prime_trim, dynamic_threshold
-            );
         } else {
-            // Only extend if we didn't trim
-            let five_prime_extension = if is_forward {
+            let ext = if is_forward {
                 self.find_upstream_extension(transcript, coverage, region, dynamic_threshold)?
             } else {
                 self.find_downstream_extension(transcript, coverage, region, dynamic_threshold)?
             };
-
-            if five_prime_extension >= MIN_CHANGE_LENGTH {
-                self.apply_five_prime_extension(
-                    transcript,
-                    five_prime_extension,
-                    is_forward,
-                    gene_id,
-                )?;
+            if ext >= MIN_CHANGE_LENGTH {
+                self.apply_five_prime_extension(transcript, ext, is_forward, region.end, gene_id)?;
                 result.five_prime_extended = true;
-                debug!(
-                    "Extended 5' UTR for transcript {} by {} bp using threshold {}",
-                    transcript.id, five_prime_extension, dynamic_threshold
-                );
             }
         }
 
-        // Check if 3' UTR should be trimmed
-        let three_prime_trim = self.find_utr_trim_needed(
-            transcript,
-            coverage,
-            region,
-            dynamic_threshold,
-            is_forward,
-            false, // is_five_prime
-        )?;
+        // 3' end
+        let three_prime_trim = if has_exon_coverage {
+            self.find_utr_trim_needed(
+                transcript,
+                coverage,
+                region,
+                dynamic_threshold,
+                is_forward,
+                false,
+            )?
+        } else {
+            0
+        };
 
-        // Apply 3' UTR trimming if needed
         if three_prime_trim >= MIN_CHANGE_LENGTH {
             self.apply_three_prime_trim(transcript, three_prime_trim, is_forward, gene_id)?;
             result.three_prime_trimmed = true;
-            debug!(
-                "Trimmed 3' UTR for transcript {} by {} bp due to insufficient coverage (threshold {})",
-                transcript.id, three_prime_trim, dynamic_threshold
-            );
         } else {
-            // Only extend if we didn't trim
-            let three_prime_extension = if is_forward {
+            let ext = if is_forward {
                 self.find_downstream_extension(transcript, coverage, region, dynamic_threshold)?
             } else {
                 self.find_upstream_extension(transcript, coverage, region, dynamic_threshold)?
             };
-
-            if three_prime_extension >= MIN_CHANGE_LENGTH {
-                self.apply_three_prime_extension(
-                    transcript,
-                    three_prime_extension,
-                    is_forward,
-                    gene_id,
-                )?;
+            if ext >= MIN_CHANGE_LENGTH {
+                self.apply_three_prime_extension(transcript, ext, is_forward, region.end, gene_id)?;
                 result.three_prime_extended = true;
-                debug!(
-                    "Extended 3' UTR for transcript {} by {} bp using threshold {}",
-                    transcript.id, three_prime_extension, dynamic_threshold
-                );
             }
         }
 
-        Ok(result)
+        transcript.update_boundaries();
+
+        Ok((result, dynamic_threshold))
     }
 
-    /// Find extension upstream of the transcript
+    /// Find continuous upstream coverage extension including small internal low-coverage dips.
     fn find_upstream_extension(
         &self,
         transcript: &Transcript,
@@ -843,42 +677,43 @@ impl RefinementEngine {
         coverage_threshold: u32,
     ) -> Result<u64> {
         let transcript_start = transcript.start;
-        let region_start = region.start;
-
-        if transcript_start <= region_start {
+        if transcript_start <= region.start {
             return Ok(0);
         }
 
-        let start_offset = (transcript_start - region_start) as usize;
-        if start_offset >= coverage.len() {
+        let start_offset = (transcript_start - region.start) as usize;
+        if start_offset > coverage.len() {
             return Ok(0);
         }
 
-        // Look upstream for continuous coverage above dynamic threshold
-        let mut extension = 0;
-        let mut consecutive_low_coverage = 0;
-        const MAX_LOW_COVERAGE_GAP: usize = 2; // Allow small gaps in coverage (reduced from 3)
+        let mut steps = 0usize;
+        let mut last_good_extension = 0usize;
+        let mut consecutive_low = 0usize;
 
-        for i in (0..start_offset).rev() {
-            if coverage[i] >= coverage_threshold {
-                extension += 1;
-                consecutive_low_coverage = 0; // Reset gap counter
-                if extension >= self.config.max_utr_extension as usize {
+        for &depth in coverage[..start_offset].iter().rev() {
+            steps += 1;
+            if depth >= coverage_threshold {
+                last_good_extension = steps;
+                consecutive_low = 0;
+                if last_good_extension >= self.config.max_utr_extension as usize {
+                    last_good_extension = self.config.max_utr_extension as usize;
                     break;
                 }
             } else {
-                consecutive_low_coverage += 1;
-                if consecutive_low_coverage > MAX_LOW_COVERAGE_GAP {
-                    break; // Stop if we hit too many consecutive low-coverage positions
+                consecutive_low += 1;
+                if consecutive_low > MAX_LOW_COVERAGE_GAP {
+                    break;
                 }
-                // Don't extend for low coverage positions - only count them as gaps
+            }
+            if steps >= self.config.max_utr_extension as usize {
+                break;
             }
         }
 
-        Ok(extension as u64)
+        Ok(last_good_extension as u64)
     }
 
-    /// Find extension downstream of the transcript
+    /// Find continuous downstream coverage extension including small internal low-coverage dips.
     fn find_downstream_extension(
         &self,
         transcript: &Transcript,
@@ -887,51 +722,56 @@ impl RefinementEngine {
         coverage_threshold: u32,
     ) -> Result<u64> {
         let transcript_end = transcript.end;
-        let region_start = region.start;
-
-        let end_offset = (transcript_end - region_start) as usize;
-        if end_offset >= coverage.len() {
+        if transcript_end < region.start {
             return Ok(0);
         }
 
-        // Look downstream for continuous coverage above dynamic threshold
-        let mut extension = 0;
-        let mut consecutive_low_coverage = 0;
-        const MAX_LOW_COVERAGE_GAP: usize = 2; // Allow small gaps in coverage (reduced from 3)
+        let end_offset = (transcript_end - region.start) as usize;
+        if end_offset + 1 >= coverage.len() {
+            return Ok(0);
+        }
 
-        for i in (end_offset + 1)..coverage.len() {
-            if coverage[i] >= coverage_threshold {
-                extension += 1;
-                consecutive_low_coverage = 0; // Reset gap counter
-                if extension >= self.config.max_utr_extension as usize {
+        let mut steps = 0usize;
+        let mut last_good_extension = 0usize;
+        let mut consecutive_low = 0usize;
+
+        for &depth in &coverage[end_offset + 1..] {
+            steps += 1;
+            if depth >= coverage_threshold {
+                last_good_extension = steps;
+                consecutive_low = 0;
+                if last_good_extension >= self.config.max_utr_extension as usize {
+                    last_good_extension = self.config.max_utr_extension as usize;
                     break;
                 }
             } else {
-                consecutive_low_coverage += 1;
-                if consecutive_low_coverage > MAX_LOW_COVERAGE_GAP {
-                    break; // Stop if we hit too many consecutive low-coverage positions
+                consecutive_low += 1;
+                if consecutive_low > MAX_LOW_COVERAGE_GAP {
+                    break;
                 }
-                // Don't extend for low coverage positions - only count them as gaps
+            }
+            if steps >= self.config.max_utr_extension as usize {
+                break;
             }
         }
 
-        Ok(extension as u64)
+        Ok(last_good_extension as u64)
     }
 
-    /// Apply 5' UTR extension
+    /// Apply 5' UTR extension (clamped to `1..=max_coord`)
     fn apply_five_prime_extension(
         &self,
         transcript: &mut Transcript,
         extension: u64,
         is_forward: bool,
+        max_coord: u64,
         gene_id: &str,
     ) -> Result<()> {
-        if transcript.exons.is_empty() {
+        if transcript.exons.is_empty() || extension == 0 {
             return Ok(());
         }
 
         if is_forward {
-            // Extend first exon upstream (ensure we don't go below 1)
             let original_start = transcript.exons[0].start;
             transcript.exons[0].start = transcript.exons[0].start.saturating_sub(extension).max(1);
             let actual_extension = original_start - transcript.exons[0].start;
@@ -947,52 +787,62 @@ impl RefinementEngine {
                 );
             }
         } else {
-            // Extend last exon downstream (reverse strand 5' UTR)
             let last_idx = transcript.exons.len() - 1;
             let original_end = transcript.exons[last_idx].end;
-            transcript.exons[last_idx].end += extension;
+            transcript.exons[last_idx].end = transcript.exons[last_idx]
+                .end
+                .saturating_add(extension)
+                .min(max_coord);
+            let actual_extension = transcript.exons[last_idx].end - original_end;
 
-            log_utr_extension(
-                gene_id,
-                &transcript.id,
-                "5PRIME",
-                original_end,
-                transcript.exons[last_idx].end,
-                extension,
-            );
+            if actual_extension > 0 {
+                log_utr_extension(
+                    gene_id,
+                    &transcript.id,
+                    "5PRIME",
+                    original_end,
+                    transcript.exons[last_idx].end,
+                    actual_extension,
+                );
+            }
         }
 
         Ok(())
     }
 
-    /// Apply 3' UTR extension
+    /// Apply 3' UTR extension (clamped to `1..=max_coord`)
     fn apply_three_prime_extension(
         &self,
         transcript: &mut Transcript,
         extension: u64,
         is_forward: bool,
+        max_coord: u64,
         gene_id: &str,
     ) -> Result<()> {
-        if transcript.exons.is_empty() {
+        if transcript.exons.is_empty() || extension == 0 {
             return Ok(());
         }
 
         if is_forward {
-            // Extend last exon downstream (forward strand 3' UTR)
             let last_idx = transcript.exons.len() - 1;
             let original_end = transcript.exons[last_idx].end;
-            transcript.exons[last_idx].end += extension;
+            transcript.exons[last_idx].end = transcript.exons[last_idx]
+                .end
+                .saturating_add(extension)
+                .min(max_coord);
+            let actual_extension = transcript.exons[last_idx].end - original_end;
 
-            log_utr_extension(
-                gene_id,
-                &transcript.id,
-                "3PRIME",
-                original_end,
-                transcript.exons[last_idx].end,
-                extension,
-            );
+            if actual_extension > 0 {
+                log_utr_extension(
+                    gene_id,
+                    &transcript.id,
+                    "3PRIME",
+                    original_end,
+                    transcript.exons[last_idx].end,
+                    actual_extension,
+                );
+            }
         } else {
-            // Extend first exon upstream (reverse strand 3' UTR)
             let original_start = transcript.exons[0].start;
             transcript.exons[0].start = transcript.exons[0].start.saturating_sub(extension).max(1);
             let actual_extension = original_start - transcript.exons[0].start;
@@ -1012,7 +862,8 @@ impl RefinementEngine {
         Ok(())
     }
 
-    /// Find how much of existing UTR should be trimmed due to lack of coverage support
+    /// Find how much existing annotated UTR (strictly outside CDS) should be trimmed.
+    /// Only trims when coverage recovers at or before the CDS/exon boundary.
     fn find_utr_trim_needed(
         &self,
         transcript: &Transcript,
@@ -1026,89 +877,118 @@ impl RefinementEngine {
             return Ok(0);
         }
 
-        // Determine which end of the transcript to analyze
-        let (utr_start, utr_end) = if is_five_prime {
-            if is_forward {
-                // 5' UTR is at the beginning of forward strand transcript
-                (transcript.start, transcript.exons[0].end)
-            } else {
-                // 5' UTR is at the end of reverse strand transcript
-                let last_idx = transcript.exons.len() - 1;
-                (transcript.exons[last_idx].start, transcript.end)
-            }
+        let is_left_end = if is_five_prime {
+            is_forward
         } else {
-            if is_forward {
-                // 3' UTR is at the end of forward strand transcript
-                let last_idx = transcript.exons.len() - 1;
-                (transcript.exons[last_idx].start, transcript.end)
-            } else {
-                // 3' UTR is at the beginning of reverse strand transcript
-                (transcript.start, transcript.exons[0].end)
-            }
+            !is_forward
+        };
+        let cds_bounds = if transcript.cds_regions.is_empty() {
+            None
+        } else {
+            let cds_min = transcript
+                .cds_regions
+                .iter()
+                .map(|c| c.start)
+                .min()
+                .unwrap();
+            let cds_max = transcript.cds_regions.iter().map(|c| c.end).max().unwrap();
+            Some((cds_min, cds_max))
         };
 
-        // Convert to coverage array indices
-        let region_start = region.start;
-        if utr_start < region_start || utr_end < region_start {
+        let (utr_start, utr_end, support_probe_pos) = if is_left_end {
+            let first = &transcript.exons[0];
+            let utr_end = match cds_bounds {
+                Some((cds_min, _)) => {
+                    if cds_min <= first.start {
+                        return Ok(0);
+                    }
+                    first.end.min(cds_min - 1)
+                }
+                None => first.end.saturating_sub(1),
+            };
+            if first.start > utr_end {
+                return Ok(0);
+            }
+            let probe = if utr_end < first.end {
+                Some(utr_end + 1)
+            } else {
+                None
+            };
+            (first.start, utr_end, probe)
+        } else {
+            let last = transcript.exons.last().unwrap();
+            let utr_start = match cds_bounds {
+                Some((_, cds_max)) => {
+                    if cds_max >= last.end {
+                        return Ok(0);
+                    }
+                    last.start.max(cds_max + 1)
+                }
+                None => last.start.saturating_add(1),
+            };
+            if utr_start > last.end {
+                return Ok(0);
+            }
+            let probe = if utr_start > last.start {
+                Some(utr_start - 1)
+            } else {
+                None
+            };
+            (utr_start, last.end, probe)
+        };
+
+        if utr_start < region.start || utr_end < region.start {
             return Ok(0);
         }
 
-        let start_offset = (utr_start - region_start) as usize;
-        let end_offset = (utr_end - region_start) as usize;
-
-        if start_offset >= coverage.len() || end_offset >= coverage.len() {
+        let start_offset = (utr_start - region.start) as usize;
+        let end_offset = (utr_end - region.start) as usize;
+        if end_offset >= coverage.len() || start_offset > end_offset {
             return Ok(0);
         }
 
-        // Look for consecutive positions with insufficient coverage from the UTR boundary inward
-        let mut trim_needed = 0;
-        let mut consecutive_low_coverage = 0;
-        const MAX_LOW_COVERAGE_GAP: usize = 3; // Allow small gaps in coverage
+        let mut trim_needed = 0u64;
+        let mut found_support = false;
 
-        // Determine direction to scan based on UTR type and strand
-        let scan_inward = if is_five_prime {
-            is_forward // For 5' UTR: forward strand scans left-to-right, reverse scans right-to-left
-        } else {
-            !is_forward // For 3' UTR: forward strand scans right-to-left, reverse scans left-to-right
-        };
-
-        if scan_inward {
-            // Scan from start toward end
-            for i in start_offset..end_offset {
-                if coverage[i] < coverage_threshold {
+        if is_left_end {
+            for &depth in &coverage[start_offset..=end_offset] {
+                if depth < coverage_threshold {
                     trim_needed += 1;
-                    consecutive_low_coverage += 1;
                 } else {
-                    // If we hit good coverage, stop trimming (we only trim from the boundary)
-                    break;
-                }
-
-                // Don't trim too aggressively - stop if we hit a long stretch of low coverage
-                if consecutive_low_coverage > MAX_LOW_COVERAGE_GAP {
+                    found_support = true;
                     break;
                 }
             }
         } else {
-            // Scan from end toward start
-            for i in (start_offset..end_offset).rev() {
-                if coverage[i] < coverage_threshold {
+            for &depth in coverage[start_offset..=end_offset].iter().rev() {
+                if depth < coverage_threshold {
                     trim_needed += 1;
-                    consecutive_low_coverage += 1;
                 } else {
-                    // If we hit good coverage, stop trimming
-                    break;
-                }
-
-                if consecutive_low_coverage > MAX_LOW_COVERAGE_GAP {
+                    found_support = true;
                     break;
                 }
             }
         }
 
-        Ok(trim_needed as u64)
+        if !found_support {
+            if let Some(probe_pos) = support_probe_pos {
+                if probe_pos >= region.start {
+                    let probe_idx = (probe_pos - region.start) as usize;
+                    if probe_idx < coverage.len() && coverage[probe_idx] >= coverage_threshold {
+                        found_support = true;
+                    }
+                }
+            }
+        }
+
+        if found_support {
+            Ok(trim_needed)
+        } else {
+            Ok(0)
+        }
     }
 
-    /// Apply 5' UTR trimming
+    /// Apply 5' UTR trimming (clamped strictly outside CDS)
     fn apply_five_prime_trim(
         &self,
         transcript: &mut Transcript,
@@ -1121,16 +1001,19 @@ impl RefinementEngine {
         }
 
         if is_forward {
-            // Trim first exon from upstream end (move start downstream)
+            let max_start = transcript
+                .cds_regions
+                .iter()
+                .map(|c| c.start)
+                .min()
+                .unwrap_or(transcript.exons[0].end)
+                .min(transcript.exons[0].end);
             let original_start = transcript.exons[0].start;
-            transcript.exons[0].start = transcript.exons[0].start + trim_length;
-
-            // Ensure we don't trim past the exon end
-            if transcript.exons[0].start >= transcript.exons[0].end {
-                transcript.exons[0].start = transcript.exons[0].end.saturating_sub(1);
-            }
-
-            let actual_trim = transcript.exons[0].start - original_start;
+            transcript.exons[0].start = transcript.exons[0]
+                .start
+                .saturating_add(trim_length)
+                .min(max_start);
+            let actual_trim = transcript.exons[0].start.saturating_sub(original_start);
             if actual_trim > 0 {
                 debug!(
                     "Trimmed 5' UTR for transcript {} (gene {}) by {} bp: {} -> {}",
@@ -1138,18 +1021,20 @@ impl RefinementEngine {
                 );
             }
         } else {
-            // Trim last exon from downstream end (move end upstream)
             let last_idx = transcript.exons.len() - 1;
+            let min_end = transcript
+                .cds_regions
+                .iter()
+                .map(|c| c.end)
+                .max()
+                .unwrap_or(transcript.exons[last_idx].start)
+                .max(transcript.exons[last_idx].start);
             let original_end = transcript.exons[last_idx].end;
-            transcript.exons[last_idx].end =
-                transcript.exons[last_idx].end.saturating_sub(trim_length);
-
-            // Ensure we don't trim past the exon start
-            if transcript.exons[last_idx].end <= transcript.exons[last_idx].start {
-                transcript.exons[last_idx].end = transcript.exons[last_idx].start + 1;
-            }
-
-            let actual_trim = original_end - transcript.exons[last_idx].end;
+            transcript.exons[last_idx].end = transcript.exons[last_idx]
+                .end
+                .saturating_sub(trim_length)
+                .max(min_end);
+            let actual_trim = original_end.saturating_sub(transcript.exons[last_idx].end);
             if actual_trim > 0 {
                 debug!(
                     "Trimmed 5' UTR for transcript {} (gene {}) by {} bp: {} -> {}",
@@ -1165,7 +1050,7 @@ impl RefinementEngine {
         Ok(())
     }
 
-    /// Apply 3' UTR trimming
+    /// Apply 3' UTR trimming (clamped strictly outside CDS)
     fn apply_three_prime_trim(
         &self,
         transcript: &mut Transcript,
@@ -1178,18 +1063,20 @@ impl RefinementEngine {
         }
 
         if is_forward {
-            // Trim last exon from downstream end (move end upstream)
             let last_idx = transcript.exons.len() - 1;
+            let min_end = transcript
+                .cds_regions
+                .iter()
+                .map(|c| c.end)
+                .max()
+                .unwrap_or(transcript.exons[last_idx].start)
+                .max(transcript.exons[last_idx].start);
             let original_end = transcript.exons[last_idx].end;
-            transcript.exons[last_idx].end =
-                transcript.exons[last_idx].end.saturating_sub(trim_length);
-
-            // Ensure we don't trim past the exon start
-            if transcript.exons[last_idx].end <= transcript.exons[last_idx].start {
-                transcript.exons[last_idx].end = transcript.exons[last_idx].start + 1;
-            }
-
-            let actual_trim = original_end - transcript.exons[last_idx].end;
+            transcript.exons[last_idx].end = transcript.exons[last_idx]
+                .end
+                .saturating_sub(trim_length)
+                .max(min_end);
+            let actual_trim = original_end.saturating_sub(transcript.exons[last_idx].end);
             if actual_trim > 0 {
                 debug!(
                     "Trimmed 3' UTR for transcript {} (gene {}) by {} bp: {} -> {}",
@@ -1201,16 +1088,19 @@ impl RefinementEngine {
                 );
             }
         } else {
-            // Trim first exon from upstream end (move start downstream)
+            let max_start = transcript
+                .cds_regions
+                .iter()
+                .map(|c| c.start)
+                .min()
+                .unwrap_or(transcript.exons[0].end)
+                .min(transcript.exons[0].end);
             let original_start = transcript.exons[0].start;
-            transcript.exons[0].start = transcript.exons[0].start + trim_length;
-
-            // Ensure we don't trim past the exon end
-            if transcript.exons[0].start >= transcript.exons[0].end {
-                transcript.exons[0].start = transcript.exons[0].end.saturating_sub(1);
-            }
-
-            let actual_trim = transcript.exons[0].start - original_start;
+            transcript.exons[0].start = transcript.exons[0]
+                .start
+                .saturating_add(trim_length)
+                .min(max_start);
+            let actual_trim = transcript.exons[0].start.saturating_sub(original_start);
             if actual_trim > 0 {
                 debug!(
                     "Trimmed 3' UTR for transcript {} (gene {}) by {} bp: {} -> {}",
@@ -1222,7 +1112,8 @@ impl RefinementEngine {
         Ok(())
     }
 
-    /// Refine UTRs with splice junction awareness (includes both trimming and extension)
+    /// Refine UTRs with independent 5' and 3' splice-junction awareness
+    #[allow(clippy::too_many_arguments)]
     fn refine_utrs_with_splice_junctions(
         &self,
         transcript: &mut Transcript,
@@ -1230,71 +1121,61 @@ impl RefinementEngine {
         coverage: &[u32],
         region: &GenomicInterval,
         gene_id: &str,
+        chromosome: &str,
         strand: Strand,
-    ) -> Result<(UtrExtensionResult, UtrRefinementResult)> {
-        // First, perform basic UTR refinement (trimming + simple extension)
-        let refinement_result = self.refine_utrs(transcript, coverage, region, gene_id)?;
-
-        // Convert refinement result to extension result for backward compatibility
-        let mut extension_result = UtrExtensionResult {
-            five_prime_extended: refinement_result.five_prime_extended,
-            three_prime_extended: refinement_result.three_prime_extended,
-        };
+        genome: &Genome,
+    ) -> Result<UtrRefinementResult> {
+        let (mut result, dynamic_threshold) =
+            self.refine_utrs(transcript, coverage, region, strand, gene_id)?;
 
         if transcript.exons.is_empty() {
-            return Ok((extension_result, refinement_result));
+            return Ok(result);
         }
-
-        // If we already extended via basic refinement, skip splice junction extensions
-        // to avoid double-extending. Only do splice junction extensions if basic didn't extend.
-        if extension_result.five_prime_extended || extension_result.three_prime_extended {
-            debug!(
-                "Skipping splice junction extensions for transcript {} - already extended via basic refinement",
-                transcript.id
-            );
-            return Ok((extension_result, refinement_result));
-        }
-
-        // Calculate dynamic coverage threshold based on existing exons
-        let dynamic_threshold =
-            self.calculate_dynamic_coverage_threshold(transcript, coverage, region)?;
 
         let is_forward = strand == Strand::Forward;
 
-        // Extend 5' UTR with splice junction awareness
-        let five_prime_result = self.extend_five_prime_utr_with_junctions(
-            transcript,
-            splice_junctions,
-            coverage,
-            region,
-            dynamic_threshold,
-            is_forward,
-            gene_id,
-        )?;
-
-        if five_prime_result {
-            extension_result.five_prime_extended = true;
+        // Evaluate 5' and 3' junction extensions independently if not already trimmed/extended
+        if !result.five_prime_extended
+            && !result.five_prime_trimmed
+            && self.extend_five_prime_utr_with_junctions(
+                transcript,
+                splice_junctions,
+                coverage,
+                region,
+                dynamic_threshold,
+                is_forward,
+                gene_id,
+                chromosome,
+                strand,
+                genome,
+            )?
+        {
+            result.five_prime_extended = true;
         }
 
-        // Extend 3' UTR with splice junction awareness
-        let three_prime_result = self.extend_three_prime_utr_with_junctions(
-            transcript,
-            splice_junctions,
-            coverage,
-            region,
-            dynamic_threshold,
-            is_forward,
-            gene_id,
-        )?;
-
-        if three_prime_result {
-            extension_result.three_prime_extended = true;
+        if !result.three_prime_extended
+            && !result.three_prime_trimmed
+            && self.extend_three_prime_utr_with_junctions(
+                transcript,
+                splice_junctions,
+                coverage,
+                region,
+                dynamic_threshold,
+                is_forward,
+                gene_id,
+                chromosome,
+                strand,
+                genome,
+            )?
+        {
+            result.three_prime_extended = true;
         }
 
-        Ok((extension_result, refinement_result))
+        Ok(result)
     }
 
-    /// Extend 5' UTR with splice junction awareness
+    /// Extend 5' UTR using the single highest-support validated splice junction
+    #[allow(clippy::too_many_arguments)]
     fn extend_five_prime_utr_with_junctions(
         &self,
         transcript: &mut Transcript,
@@ -1304,68 +1185,121 @@ impl RefinementEngine {
         coverage_threshold: u32,
         is_forward: bool,
         gene_id: &str,
+        chromosome: &str,
+        strand: Strand,
+        genome: &Genome,
     ) -> Result<bool> {
-        // Get the current 5' end of the transcript
-        let current_five_prime_pos = if is_forward {
+        let current_boundary = if is_forward {
             transcript.exons[0].start
         } else {
             transcript.exons.last().unwrap().end
         };
 
-        // Find potential extension region
-        let extension_start = if is_forward {
-            region.start
+        let (extension_start, extension_end) = if is_forward {
+            (region.start, current_boundary.saturating_sub(1))
         } else {
-            current_five_prime_pos + 1
-        };
-
-        let extension_end = if is_forward {
-            current_five_prime_pos.saturating_sub(1)
-        } else {
-            region
-                .end
-                .min(current_five_prime_pos + self.config.max_utr_extension as u64)
+            (
+                current_boundary.saturating_add(1),
+                region
+                    .end
+                    .min(current_boundary.saturating_add(self.config.max_utr_extension as u64)),
+            )
         };
 
         if extension_start >= extension_end {
             return Ok(false);
         }
 
-        // Find splice junctions in the extension region that could extend the 5' UTR
-        let relevant_junctions = self.find_junctions_in_extension_region(
+        let Some(best_junction) = self.find_best_junction_in_extension_region(
             splice_junctions,
             extension_start,
             extension_end,
-            current_five_prime_pos,
+            current_boundary,
             is_forward,
-            true, // is_five_prime
-        );
+            true,
+            chromosome,
+            strand,
+            genome,
+        ) else {
+            return Ok(false);
+        };
 
-        if relevant_junctions.is_empty() {
-            // No splice junctions found, fall back to simple coverage-based extension
-            return self.extend_five_prime_simple(
-                transcript,
+        let new_exon = if is_forward {
+            let potential_end = best_junction.donor_pos;
+            let actual_start = self.find_coverage_start(
                 coverage,
                 region,
+                region.start,
+                potential_end,
                 coverage_threshold,
-                is_forward,
-                gene_id,
             );
+            if actual_start + MIN_CHANGE_LENGTH - 1 <= potential_end
+                && potential_end < transcript.exons[0].start
+            {
+                Some(Exon {
+                    id: None,
+                    start: actual_start,
+                    end: potential_end,
+                })
+            } else {
+                None
+            }
+        } else {
+            let potential_start = best_junction.acceptor_pos;
+            let actual_end = self.find_coverage_end(
+                coverage,
+                region,
+                potential_start,
+                region.end,
+                coverage_threshold,
+            );
+            let last_end = transcript.exons.last().unwrap().end;
+            if potential_start + MIN_CHANGE_LENGTH - 1 <= actual_end && potential_start > last_end {
+                Some(Exon {
+                    id: None,
+                    start: potential_start,
+                    end: actual_end,
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(exon) = new_exon {
+            let exon_start = exon.start;
+            let exon_end = exon.end;
+            if is_forward {
+                let prev = transcript.exons[0].start;
+                transcript.exons.insert(0, exon);
+                log_utr_extension(
+                    gene_id,
+                    &transcript.id,
+                    "5PRIME_JUNCTION",
+                    prev,
+                    exon_start,
+                    prev - exon_start,
+                );
+            } else {
+                let prev = transcript.exons.last().unwrap().end;
+                transcript.exons.push(exon);
+                log_utr_extension(
+                    gene_id,
+                    &transcript.id,
+                    "5PRIME_JUNCTION",
+                    prev,
+                    exon_end,
+                    exon_end - prev,
+                );
+            }
+            transcript.update_boundaries();
+            return Ok(true);
         }
 
-        // Extend using splice junctions to create proper exon-intron structure
-        self.extend_five_prime_with_junctions(
-            transcript,
-            &relevant_junctions,
-            coverage,
-            region,
-            coverage_threshold,
-            is_forward,
-            gene_id,
-        )
+        Ok(false)
     }
 
-    /// Extend 3' UTR with splice junction awareness
+    /// Extend 3' UTR using the single highest-support validated splice junction
+    #[allow(clippy::too_many_arguments)]
     fn extend_three_prime_utr_with_junctions(
         &self,
         transcript: &mut Transcript,
@@ -1375,484 +1309,297 @@ impl RefinementEngine {
         coverage_threshold: u32,
         is_forward: bool,
         gene_id: &str,
+        chromosome: &str,
+        strand: Strand,
+        genome: &Genome,
     ) -> Result<bool> {
-        // Get the current 3' end of the transcript
-        let current_three_prime_pos = if is_forward {
+        let current_boundary = if is_forward {
             transcript.exons.last().unwrap().end
         } else {
             transcript.exons[0].start
         };
 
-        // Find potential extension region
-        let extension_start = if is_forward {
-            current_three_prime_pos + 1
+        let (extension_start, extension_end) = if is_forward {
+            (
+                current_boundary.saturating_add(1),
+                region
+                    .end
+                    .min(current_boundary.saturating_add(self.config.max_utr_extension as u64)),
+            )
         } else {
-            region.start
-        };
-
-        let extension_end = if is_forward {
-            region
-                .end
-                .min(current_three_prime_pos + self.config.max_utr_extension as u64)
-        } else {
-            current_three_prime_pos.saturating_sub(1)
+            (region.start, current_boundary.saturating_sub(1))
         };
 
         if extension_start >= extension_end {
             return Ok(false);
         }
 
-        // Find splice junctions in the extension region that could extend the 3' UTR
-        let relevant_junctions = self.find_junctions_in_extension_region(
+        let Some(best_junction) = self.find_best_junction_in_extension_region(
             splice_junctions,
             extension_start,
             extension_end,
-            current_three_prime_pos,
+            current_boundary,
             is_forward,
-            false, // is_five_prime
-        );
+            false,
+            chromosome,
+            strand,
+            genome,
+        ) else {
+            return Ok(false);
+        };
 
-        if relevant_junctions.is_empty() {
-            // No splice junctions found, fall back to simple coverage-based extension
-            return self.extend_three_prime_simple(
-                transcript,
+        let new_exon = if is_forward {
+            let potential_start = best_junction.acceptor_pos;
+            let actual_end = self.find_coverage_end(
                 coverage,
                 region,
+                potential_start,
+                region.end,
                 coverage_threshold,
-                is_forward,
-                gene_id,
             );
+            let last_end = transcript.exons.last().unwrap().end;
+            if potential_start + MIN_CHANGE_LENGTH - 1 <= actual_end && potential_start > last_end {
+                Some(Exon {
+                    id: None,
+                    start: potential_start,
+                    end: actual_end,
+                })
+            } else {
+                None
+            }
+        } else {
+            let potential_end = best_junction.donor_pos;
+            let actual_start = self.find_coverage_start(
+                coverage,
+                region,
+                region.start,
+                potential_end,
+                coverage_threshold,
+            );
+            if actual_start + MIN_CHANGE_LENGTH - 1 <= potential_end
+                && potential_end < transcript.exons[0].start
+            {
+                Some(Exon {
+                    id: None,
+                    start: actual_start,
+                    end: potential_end,
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(exon) = new_exon {
+            let exon_start = exon.start;
+            let exon_end = exon.end;
+            if is_forward {
+                let prev = transcript.exons.last().unwrap().end;
+                transcript.exons.push(exon);
+                log_utr_extension(
+                    gene_id,
+                    &transcript.id,
+                    "3PRIME_JUNCTION",
+                    prev,
+                    exon_end,
+                    exon_end - prev,
+                );
+            } else {
+                let prev = transcript.exons[0].start;
+                transcript.exons.insert(0, exon);
+                log_utr_extension(
+                    gene_id,
+                    &transcript.id,
+                    "3PRIME_JUNCTION",
+                    prev,
+                    exon_start,
+                    prev - exon_start,
+                );
+            }
+            transcript.update_boundaries();
+            return Ok(true);
         }
 
-        // Extend using splice junctions to create proper exon-intron structure
-        self.extend_three_prime_with_junctions(
-            transcript,
-            &relevant_junctions,
-            coverage,
-            region,
-            coverage_threshold,
-            is_forward,
-            gene_id,
-        )
+        Ok(false)
     }
 
-    /// Find splice junctions in the extension region
-    fn find_junctions_in_extension_region(
+    /// Select the single highest-support validated splice junction extending a UTR boundary.
+    #[allow(clippy::too_many_arguments)]
+    fn find_best_junction_in_extension_region<'a>(
         &self,
-        splice_junctions: &[SpliceJunction],
+        splice_junctions: &'a [SpliceJunction],
         extension_start: u64,
         extension_end: u64,
         current_boundary: u64,
         is_forward: bool,
         is_five_prime: bool,
-    ) -> Vec<SpliceJunction> {
-        let mut relevant_junctions = Vec::new();
+        chromosome: &str,
+        strand: Strand,
+        genome: &Genome,
+    ) -> Option<&'a SpliceJunction> {
+        let mut best: Option<&SpliceJunction> = None;
 
         for junction in splice_junctions {
             if junction.support_count < self.config.min_splice_support {
                 continue;
             }
 
-            // Check if junction is in the extension region and connects to the transcript
-            let junction_connects = if is_five_prime {
-                if is_forward {
-                    // 5' extension on forward strand: look for junctions that end at current start
+            let connects = match (is_five_prime, is_forward) {
+                (true, true) | (false, false) => {
                     junction.acceptor_pos == current_boundary
                         && junction.donor_pos >= extension_start
                         && junction.donor_pos < extension_end
-                } else {
-                    // 5' extension on reverse strand: look for junctions that start at current end
-                    junction.donor_pos == current_boundary
-                        && junction.acceptor_pos >= extension_start
-                        && junction.acceptor_pos < extension_end
                 }
-            } else {
-                // 3' extension
-                if is_forward {
-                    // 3' extension on forward strand: look for junctions that start at current end
+                (true, false) | (false, true) => {
                     junction.donor_pos == current_boundary
                         && junction.acceptor_pos >= extension_start
                         && junction.acceptor_pos < extension_end
-                } else {
-                    // 3' extension on reverse strand: look for junctions that end at current start
-                    junction.acceptor_pos == current_boundary
-                        && junction.donor_pos >= extension_start
-                        && junction.donor_pos < extension_end
                 }
             };
 
-            if junction_connects {
-                relevant_junctions.push(junction.clone());
+            if !connects {
+                continue;
+            }
+
+            if self.config.validate_splice_sites
+                && !validate_splice_sites(
+                    junction.donor_pos,
+                    junction.acceptor_pos,
+                    strand,
+                    chromosome,
+                    genome,
+                )
+            {
+                continue;
+            }
+
+            let replace = match best {
+                None => true,
+                Some(prev) => {
+                    let cur_len = junction.acceptor_pos.saturating_sub(junction.donor_pos);
+                    let prev_len = prev.acceptor_pos.saturating_sub(prev.donor_pos);
+                    junction.support_count > prev.support_count
+                        || (junction.support_count == prev.support_count && cur_len < prev_len)
+                }
+            };
+            if replace {
+                best = Some(junction);
             }
         }
 
-        // Sort junctions by position for consistent processing
-        relevant_junctions.sort_by_key(|j| {
-            if is_forward {
-                j.donor_pos
-            } else {
-                j.acceptor_pos
-            }
-        });
-
-        debug!(
-            "Found {} relevant splice junctions for {} UTR extension",
-            relevant_junctions.len(),
-            if is_five_prime { "5'" } else { "3'" }
-        );
-
-        relevant_junctions
+        best
     }
 
-    /// Extend the analysis interval to capture potential UTR extensions
-    fn extend_interval_for_analysis(&self, interval: &GenomicInterval) -> GenomicInterval {
+    /// Extend the analysis interval clamped to `[1, chrom_len]`.
+    fn extend_interval_for_analysis(
+        &self,
+        interval: &GenomicInterval,
+        chrom_len: u64,
+    ) -> GenomicInterval {
         GenomicInterval {
             chromosome: interval.chromosome.clone(),
             start: interval
                 .start
                 .saturating_sub(self.config.max_utr_extension as u64)
                 .max(1),
-            end: interval.end + self.config.max_utr_extension as u64,
+            end: interval
+                .end
+                .saturating_add(self.config.max_utr_extension as u64)
+                .min(chrom_len),
             strand: interval.strand,
         }
     }
 
-    /// Extend 5' UTR using splice junctions to create proper exon-intron structure
-    fn extend_five_prime_with_junctions(
-        &self,
-        transcript: &mut Transcript,
-        junctions: &[SpliceJunction],
-        coverage: &[u32],
-        region: &GenomicInterval,
-        coverage_threshold: u32,
-        is_forward: bool,
-        gene_id: &str,
-    ) -> Result<bool> {
-        if junctions.is_empty() {
-            return Ok(false);
-        }
-
-        let mut extended = false;
-        let original_exon_count = transcript.exons.len();
-
-        // Process junctions to add new 5' exons
-        for junction in junctions {
-            // Determine the new exon boundaries based on junction and coverage
-            let new_exon = if is_forward {
-                // For forward strand, new exon is upstream of the junction
-                let potential_start = region.start;
-                let potential_end = junction.donor_pos;
-
-                // Find actual start based on coverage
-                let actual_start = self.find_coverage_start(
-                    coverage,
-                    region,
-                    potential_start,
-                    potential_end,
-                    coverage_threshold,
-                )?;
-
-                if actual_start < potential_end {
-                    Some(Exon {
-                        id: None, // Will be assigned during output
-                        start: actual_start,
-                        end: potential_end,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                // For reverse strand, new exon is downstream of the junction
-                let potential_start = junction.acceptor_pos;
-                let potential_end = region.end;
-
-                // Find actual end based on coverage
-                let actual_end = self.find_coverage_end(
-                    coverage,
-                    region,
-                    potential_start,
-                    potential_end,
-                    coverage_threshold,
-                )?;
-
-                if potential_start < actual_end {
-                    Some(Exon {
-                        id: None, // Will be assigned during output
-                        start: potential_start,
-                        end: actual_end,
-                    })
-                } else {
-                    None
-                }
-            };
-
-            if let Some(exon) = new_exon {
-                // Store exon coordinates before moving
-                let exon_start = exon.start;
-                let exon_end = exon.end;
-
-                // Add the new exon to the transcript
-                if is_forward {
-                    transcript.exons.insert(0, exon);
-                } else {
-                    transcript.exons.push(exon);
-                }
-                extended = true;
-
-                debug!(
-                    "Added new 5' UTR exon to transcript {} at {}-{} via splice junction",
-                    transcript.id, exon_start, exon_end
-                );
-
-                // Log the extension
-                log_utr_extension(
-                    gene_id,
-                    &transcript.id,
-                    "5PRIME_JUNCTION",
-                    if is_forward {
-                        transcript.exons[1].start
-                    } else {
-                        transcript.exons[transcript.exons.len() - 2].end
-                    },
-                    if is_forward { exon_start } else { exon_end },
-                    if is_forward {
-                        transcript.exons[1].start - exon_start
-                    } else {
-                        exon_end - transcript.exons[transcript.exons.len() - 2].end
-                    },
-                );
-            }
-        }
-
-        if extended {
-            transcript.update_boundaries();
-            debug!(
-                "Extended 5' UTR for transcript {} from {} to {} exons using splice junctions",
-                transcript.id,
-                original_exon_count,
-                transcript.exons.len()
-            );
-        }
-
-        Ok(extended)
-    }
-
-    /// Extend 3' UTR using splice junctions to create proper exon-intron structure
-    fn extend_three_prime_with_junctions(
-        &self,
-        transcript: &mut Transcript,
-        junctions: &[SpliceJunction],
-        coverage: &[u32],
-        region: &GenomicInterval,
-        coverage_threshold: u32,
-        is_forward: bool,
-        gene_id: &str,
-    ) -> Result<bool> {
-        if junctions.is_empty() {
-            return Ok(false);
-        }
-
-        let mut extended = false;
-        let original_exon_count = transcript.exons.len();
-
-        // Process junctions to add new 3' exons
-        for junction in junctions {
-            // Determine the new exon boundaries based on junction and coverage
-            let new_exon = if is_forward {
-                // For forward strand, new exon is downstream of the junction
-                let potential_start = junction.acceptor_pos;
-                let potential_end = region.end;
-
-                // Find actual end based on coverage
-                let actual_end = self.find_coverage_end(
-                    coverage,
-                    region,
-                    potential_start,
-                    potential_end,
-                    coverage_threshold,
-                )?;
-
-                if potential_start < actual_end {
-                    Some(Exon {
-                        id: None, // Will be assigned during output
-                        start: potential_start,
-                        end: actual_end,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                // For reverse strand, new exon is upstream of the junction
-                let potential_start = region.start;
-                let potential_end = junction.donor_pos;
-
-                // Find actual start based on coverage
-                let actual_start = self.find_coverage_start(
-                    coverage,
-                    region,
-                    potential_start,
-                    potential_end,
-                    coverage_threshold,
-                )?;
-
-                if actual_start < potential_end {
-                    Some(Exon {
-                        id: None, // Will be assigned during output
-                        start: actual_start,
-                        end: potential_end,
-                    })
-                } else {
-                    None
-                }
-            };
-
-            if let Some(exon) = new_exon {
-                // Store exon coordinates before moving
-                let exon_start = exon.start;
-                let exon_end = exon.end;
-
-                // Add the new exon to the transcript
-                if is_forward {
-                    transcript.exons.push(exon);
-                } else {
-                    transcript.exons.insert(0, exon);
-                }
-                extended = true;
-
-                debug!(
-                    "Added new 3' UTR exon to transcript {} at {}-{} via splice junction",
-                    transcript.id, exon_start, exon_end
-                );
-
-                // Log the extension
-                log_utr_extension(
-                    gene_id,
-                    &transcript.id,
-                    "3PRIME_JUNCTION",
-                    if is_forward {
-                        transcript.exons[transcript.exons.len() - 2].end
-                    } else {
-                        transcript.exons[1].start
-                    },
-                    if is_forward { exon_end } else { exon_start },
-                    if is_forward {
-                        exon_end - transcript.exons[transcript.exons.len() - 2].end
-                    } else {
-                        transcript.exons[1].start - exon_start
-                    },
-                );
-            }
-        }
-
-        if extended {
-            transcript.update_boundaries();
-            debug!(
-                "Extended 3' UTR for transcript {} from {} to {} exons using splice junctions",
-                transcript.id,
-                original_exon_count,
-                transcript.exons.len()
-            );
-        }
-
-        Ok(extended)
-    }
-
-    /// Find the start of coverage-supported region
+    /// Walk continuously leftward from `anchor_end` (inclusive) to find a 1-based inclusive exon start.
     fn find_coverage_start(
         &self,
         coverage: &[u32],
         region: &GenomicInterval,
-        search_start: u64,
-        search_end: u64,
+        min_start: u64,
+        anchor_end: u64,
         threshold: u32,
-    ) -> Result<u64> {
-        let start_offset = (search_start.saturating_sub(region.start)) as usize;
-        let end_offset = ((search_end.saturating_sub(region.start)) as usize).min(coverage.len());
+    ) -> u64 {
+        if anchor_end < region.start || anchor_end < min_start || coverage.is_empty() {
+            return anchor_end.saturating_add(1);
+        }
 
-        // Find the leftmost position with sufficient coverage
-        for i in start_offset..end_offset {
+        let start_bound = min_start.max(region.start);
+        let start_offset = (start_bound - region.start) as usize;
+        let end_offset =
+            ((anchor_end - region.start) as usize).min(coverage.len().saturating_sub(1));
+        if start_offset > end_offset {
+            return anchor_end.saturating_add(1);
+        }
+
+        let mut last_good: Option<u64> = None;
+        let mut consecutive_low = 0usize;
+        let mut steps = 0usize;
+
+        for i in (start_offset..=end_offset).rev() {
+            steps += 1;
             if coverage[i] >= threshold {
-                return Ok(region.start + i as u64);
+                last_good = Some(region.start + i as u64);
+                consecutive_low = 0;
+            } else {
+                consecutive_low += 1;
+                if consecutive_low > MAX_LOW_COVERAGE_GAP {
+                    break;
+                }
+            }
+            if steps >= self.config.max_utr_extension as usize {
+                break;
             }
         }
 
-        // If no coverage found, return the search end
-        Ok(search_end)
+        last_good.unwrap_or(anchor_end.saturating_add(1))
     }
 
-    /// Find the end of coverage-supported region
+    /// Walk continuously rightward from `anchor_start` (inclusive) to find a 1-based inclusive exon end.
     fn find_coverage_end(
         &self,
         coverage: &[u32],
         region: &GenomicInterval,
-        search_start: u64,
-        search_end: u64,
+        anchor_start: u64,
+        max_end: u64,
         threshold: u32,
-    ) -> Result<u64> {
-        let start_offset = (search_start.saturating_sub(region.start)) as usize;
-        let end_offset = ((search_end.saturating_sub(region.start)) as usize).min(coverage.len());
+    ) -> u64 {
+        if anchor_start < region.start || anchor_start > max_end || coverage.is_empty() {
+            return anchor_start.saturating_sub(1);
+        }
 
-        // Find the rightmost position with sufficient coverage
-        for i in (start_offset..end_offset).rev() {
-            if coverage[i] >= threshold {
-                return Ok(region.start + i as u64 + 1); // +1 because end is exclusive
+        let end_bound = max_end.min(region.end);
+        let start_offset = (anchor_start - region.start) as usize;
+        let end_offset =
+            ((end_bound - region.start) as usize).min(coverage.len().saturating_sub(1));
+        if start_offset > end_offset {
+            return anchor_start.saturating_sub(1);
+        }
+
+        let mut last_good: Option<u64> = None;
+        let mut consecutive_low = 0usize;
+        let mut steps = 0usize;
+
+        for (i, &depth) in coverage
+            .iter()
+            .enumerate()
+            .take(end_offset + 1)
+            .skip(start_offset)
+        {
+            steps += 1;
+            if depth >= threshold {
+                last_good = Some(region.start + i as u64);
+                consecutive_low = 0;
+            } else {
+                consecutive_low += 1;
+                if consecutive_low > MAX_LOW_COVERAGE_GAP {
+                    break;
+                }
+            }
+            if steps >= self.config.max_utr_extension as usize {
+                break;
             }
         }
 
-        // If no coverage found, return the search start
-        Ok(search_start)
-    }
-
-    /// Simple 5' UTR extension fallback (coverage-based only)
-    fn extend_five_prime_simple(
-        &self,
-        transcript: &mut Transcript,
-        coverage: &[u32],
-        region: &GenomicInterval,
-        coverage_threshold: u32,
-        is_forward: bool,
-        gene_id: &str,
-    ) -> Result<bool> {
-        // Use the original extension logic as fallback
-        let extension = if is_forward {
-            self.find_upstream_extension(transcript, coverage, region, coverage_threshold)?
-        } else {
-            self.find_downstream_extension(transcript, coverage, region, coverage_threshold)?
-        };
-
-        const MIN_EXTENSION_LENGTH: u64 = 5;
-        if extension >= MIN_EXTENSION_LENGTH {
-            self.apply_five_prime_extension(transcript, extension, is_forward, gene_id)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Simple 3' UTR extension fallback (coverage-based only)
-    fn extend_three_prime_simple(
-        &self,
-        transcript: &mut Transcript,
-        coverage: &[u32],
-        region: &GenomicInterval,
-        coverage_threshold: u32,
-        is_forward: bool,
-        gene_id: &str,
-    ) -> Result<bool> {
-        // Use the original extension logic as fallback
-        let extension = if is_forward {
-            self.find_downstream_extension(transcript, coverage, region, coverage_threshold)?
-        } else {
-            self.find_upstream_extension(transcript, coverage, region, coverage_threshold)?
-        };
-
-        const MIN_EXTENSION_LENGTH: u64 = 5;
-        if extension >= MIN_EXTENSION_LENGTH {
-            self.apply_three_prime_extension(transcript, extension, is_forward, gene_id)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        last_good.unwrap_or(anchor_start.saturating_sub(1))
     }
 
     /// Detect novel genes from RNA-seq evidence in regions without existing annotations
@@ -1861,30 +1608,30 @@ impl RefinementEngine {
         existing_genes: &[GeneModel],
         bam_file_path: &std::path::Path,
         genome: &Genome,
+        effective_library_type: LibraryType,
     ) -> Result<Vec<GeneModel>> {
         info!("Scanning for novel gene candidates...");
 
-        // Create a BAM reader for novel gene detection
         let mut bam_reader = BamReader::new(bam_file_path)?;
         let mut novel_genes = Vec::new();
 
-        // Process each chromosome
-        for (chromosome, sequence) in &genome.sequences {
+        for chromosome in &genome.sequence_order {
+            let Some(sequence) = genome.sequences.get(chromosome) else {
+                continue;
+            };
             debug!("Scanning chromosome {} for novel genes", chromosome);
 
-            // Get existing gene intervals on this chromosome
             let existing_intervals = self.get_existing_gene_intervals(existing_genes, chromosome);
 
-            // Find uncovered regions with spliced alignments
             let alignment_clusters = self.find_alignment_clusters(
                 &mut bam_reader,
                 chromosome,
                 sequence.sequence.len() as u64,
                 &existing_intervals,
                 genome,
+                effective_library_type,
             )?;
 
-            // Convert clusters to gene candidates
             for cluster in alignment_clusters {
                 if let Some(gene_candidate) = self.cluster_to_gene_candidate(cluster, genome)? {
                     novel_genes.push(gene_candidate);
@@ -1908,16 +1655,11 @@ impl RefinementEngine {
         genes
             .iter()
             .filter(|gene| gene.chromosome == chromosome)
-            .map(|gene| GenomicInterval {
-                chromosome: gene.chromosome.clone(),
-                start: gene.start,
-                end: gene.end,
-                strand: gene.strand,
-            })
+            .map(|gene| gene.interval())
             .collect()
     }
 
-    /// Find clusters of alignments in uncovered regions (simplified implementation)
+    /// Find clusters of supported novel splice junctions across both strands
     fn find_alignment_clusters(
         &self,
         bam_reader: &mut BamReader,
@@ -1925,74 +1667,67 @@ impl RefinementEngine {
         chromosome_length: u64,
         existing_intervals: &[GenomicInterval],
         genome: &Genome,
+        effective_library_type: LibraryType,
     ) -> Result<Vec<AlignmentCluster>> {
-        debug!("Finding alignment clusters on chromosome {}", chromosome);
+        if chromosome_length == 0 {
+            return Ok(Vec::new());
+        }
 
-        // Get all splice junctions on this chromosome (both strands)
+        let bam_chrom = self.bam_contig(chromosome);
         let region = GenomicInterval {
-            chromosome: chromosome.to_string(),
+            chromosome: bam_chrom.to_string(),
             start: 1,
             end: chromosome_length,
-            strand: Strand::Forward, // This parameter is not used for junction extraction
+            strand: Strand::Unknown,
         };
         let splice_junctions = bam_reader
-            .get_splice_junctions_in_region_with_library_type(&region, self.config.library_type)?;
+            .get_splice_junctions_in_region_with_library_type(&region, effective_library_type)?;
 
-        debug!(
-            "Found {} total splice junctions on chromosome {}",
-            splice_junctions.len(),
-            chromosome
-        );
+        let mut novel_junctions = Vec::new();
+        for mut junction in splice_junctions {
+            if junction.support_count < self.config.min_splice_support {
+                continue;
+            }
+            if self.junction_overlaps_existing_genes(&junction, existing_intervals) {
+                continue;
+            }
 
-        // Debug: Check strand distribution
-        let forward_count = splice_junctions
-            .iter()
-            .filter(|j| j.strand == Strand::Forward)
-            .count();
-        let reverse_count = splice_junctions
-            .iter()
-            .filter(|j| j.strand == Strand::Reverse)
-            .count();
-        let unknown_count = splice_junctions
-            .iter()
-            .filter(|j| j.strand == Strand::Unknown)
-            .count();
-        debug!(
-            "Strand distribution: Forward={}, Reverse={}, Unknown={}",
-            forward_count, reverse_count, unknown_count
-        );
+            if self.config.validate_splice_sites {
+                if junction.strand == Strand::Unknown {
+                    let fwd = validate_splice_sites(
+                        junction.donor_pos,
+                        junction.acceptor_pos,
+                        Strand::Forward,
+                        chromosome,
+                        genome,
+                    );
+                    let rev = validate_splice_sites(
+                        junction.donor_pos,
+                        junction.acceptor_pos,
+                        Strand::Reverse,
+                        chromosome,
+                        genome,
+                    );
+                    match (fwd, rev) {
+                        (true, false) => junction.strand = Strand::Forward,
+                        (false, true) => junction.strand = Strand::Reverse,
+                        _ => continue,
+                    }
+                } else if !validate_splice_sites(
+                    junction.donor_pos,
+                    junction.acceptor_pos,
+                    junction.strand,
+                    chromosome,
+                    genome,
+                ) {
+                    continue;
+                }
+            }
 
-        // Filter out junctions that overlap with existing genes or have invalid splice sites
-        let novel_junctions: Vec<_> = splice_junctions
-            .into_iter()
-            .filter(|junction| {
-                !self.junction_overlaps_existing_genes(junction, existing_intervals)
-                    && (!self.config.validate_splice_sites
-                        || self.validate_splice_junction(junction, genome))
-            })
-            .collect();
+            junction.chromosome = chromosome.to_string();
+            novel_junctions.push(junction);
+        }
 
-        debug!("Found {} novel splice junctions", novel_junctions.len());
-
-        // Debug: Check strand distribution of novel junctions
-        let novel_forward = novel_junctions
-            .iter()
-            .filter(|j| j.strand == Strand::Forward)
-            .count();
-        let novel_reverse = novel_junctions
-            .iter()
-            .filter(|j| j.strand == Strand::Reverse)
-            .count();
-        let novel_unknown = novel_junctions
-            .iter()
-            .filter(|j| j.strand == Strand::Unknown)
-            .count();
-        debug!(
-            "Novel junction strands: Forward={}, Reverse={}, Unknown={}",
-            novel_forward, novel_reverse, novel_unknown
-        );
-
-        // Create clusters and remove duplicates at same coordinates
         let mut clusters: Vec<AlignmentCluster> = novel_junctions
             .into_iter()
             .map(|junction| AlignmentCluster {
@@ -2000,15 +1735,13 @@ impl RefinementEngine {
                 start: junction.donor_pos.min(junction.acceptor_pos),
                 end: junction.donor_pos.max(junction.acceptor_pos),
                 strand: junction.strand,
+                alignment_count: junction.support_count,
                 splice_junctions: vec![junction],
                 coverage_profile: Vec::new(),
-                alignment_count: 1,
             })
             .collect();
 
-        // Remove clusters that overlap at the same coordinates but different strands
-        // Keep the one with higher support
-        clusters.sort_by_key(|c| (c.start, c.end, c.alignment_count));
+        clusters.sort_by_key(|c| (c.start, c.end, std::cmp::Reverse(c.alignment_count)));
         let mut filtered_clusters = Vec::new();
         let mut i = 0;
 
@@ -2017,7 +1750,6 @@ impl RefinementEngine {
             let mut best_cluster = current.clone();
             let mut j = i + 1;
 
-            // Check for overlapping clusters at same coordinates
             while j < clusters.len()
                 && clusters[j].start == current.start
                 && clusters[j].end == current.end
@@ -2032,10 +1764,7 @@ impl RefinementEngine {
             i = j;
         }
 
-        let clusters = filtered_clusters;
-
-        debug!("Formed {} alignment clusters", clusters.len());
-        Ok(clusters)
+        Ok(filtered_clusters)
     }
 
     /// Check if a splice junction overlaps with existing gene intervals
@@ -2049,26 +1778,19 @@ impl RefinementEngine {
 
         existing_intervals
             .iter()
-            .any(|interval| junction_start < interval.end && junction_end > interval.start)
+            .any(|interval| junction_start <= interval.end && junction_end >= interval.start)
     }
 
-    /// Convert an alignment cluster to a gene candidate (simplified implementation)
+    /// Convert an alignment cluster to a gene candidate
     fn cluster_to_gene_candidate(
         &self,
         cluster: AlignmentCluster,
-        _genome: &Genome,
+        genome: &Genome,
     ) -> Result<Option<GeneModel>> {
-        // Check if cluster meets minimum requirements
-        if cluster.end - cluster.start < self.config.min_novel_gene_length {
-            debug!(
-                "Cluster too short: {} bp < {} bp minimum",
-                cluster.end - cluster.start,
-                self.config.min_novel_gene_length
-            );
+        if cluster.end.saturating_sub(cluster.start) + 1 < self.config.min_novel_gene_length {
             return Ok(None);
         }
 
-        // Create a simple single-exon gene for now
         let gene_id = format!(
             "novel_{}_{}_{}_{}",
             cluster.chromosome,
@@ -2087,17 +1809,19 @@ impl RefinementEngine {
             id: Some(format!("{}-T1.exon1", gene_id)),
         };
 
-        // Predict CDS regions for the novel gene
-        let cds_regions =
-            self.predict_cds_for_novel_gene(&gene_id, &[exon.clone()], cluster.strand, _genome)?;
+        let cds_regions = self.predict_cds_for_novel_gene(
+            &gene_id,
+            &cluster.chromosome,
+            std::slice::from_ref(&exon),
+            cluster.strand,
+            genome,
+        )?;
 
-        // Only create gene if we found a valid CDS
         if cds_regions.is_empty() {
             debug!("No valid CDS found for novel gene candidate {}", gene_id);
             return Ok(None);
         }
 
-        // Create transcript
         let transcript = Transcript {
             id: format!("{}-T1", gene_id),
             name: Some("Novel transcript".to_string()),
@@ -2107,12 +1831,11 @@ impl RefinementEngine {
             cds_regions,
             five_prime_utr: None,
             three_prime_utr: None,
-            original_attributes: std::collections::HashMap::new(),
+            original_attributes: HashMap::new(),
         };
 
-        // Create gene model
-        let mut original_cds_lengths = std::collections::HashMap::new();
-        original_cds_lengths.insert(transcript.id.clone(), 0); // Novel genes start with no CDS
+        let mut original_cds_lengths = HashMap::new();
+        original_cds_lengths.insert(transcript.id.clone(), 0);
 
         let gene_model = GeneModel {
             id: gene_id,
@@ -2122,53 +1845,43 @@ impl RefinementEngine {
             end: cluster.end,
             strand: cluster.strand,
             transcripts: vec![transcript],
-            original_attributes: std::collections::HashMap::new(),
+            original_attributes: HashMap::new(),
             has_structural_changes: false,
             original_cds_lengths,
         };
 
-        info!(
-            "Created novel gene candidate: {} ({}:{}-{})",
-            gene_model.id, gene_model.chromosome, gene_model.start, gene_model.end
-        );
-
         Ok(Some(gene_model))
     }
 
-    /// Predict CDS regions for a novel gene by finding the longest ORF
+    /// Predict CDS regions for a novel gene by finding the longest complete stopped ORF
     fn predict_cds_for_novel_gene(
         &self,
         gene_id: &str,
+        chromosome: &str,
         exons: &[Exon],
         strand: Strand,
         genome: &Genome,
-    ) -> Result<Vec<crate::types::CdsRegion>> {
+    ) -> Result<Vec<CdsRegion>> {
         if exons.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Get the chromosome sequence
-        let chr_name = gene_id.split('_').nth(1).unwrap_or("unknown");
-
-        let genome_seq = match genome.sequences.get(chr_name) {
-            Some(seq) => &seq.sequence,
-            None => {
-                debug!("Could not find chromosome sequence for {}", chr_name);
-                return Ok(Vec::new());
-            }
+        let Some(genome_seq) = genome.sequences.get(chromosome) else {
+            debug!("Could not find chromosome sequence for {}", chromosome);
+            return Ok(Vec::new());
         };
 
-        // Extract exon sequences and concatenate
         let mut transcript_seq = String::new();
-
         for exon in exons {
-            let start_idx = (exon.start - 1) as usize; // Convert to 0-based
+            if exon.start == 0 || exon.start > exon.end {
+                continue;
+            }
+            let start_idx = (exon.start - 1) as usize;
             let end_idx = exon.end as usize;
-
-            if end_idx <= genome_seq.len() && start_idx < end_idx {
-                let exon_seq = &genome_seq[start_idx..end_idx];
-                let exon_str = std::str::from_utf8(exon_seq).unwrap_or("");
-                transcript_seq.push_str(exon_str);
+            if end_idx <= genome_seq.sequence.len() && start_idx < end_idx {
+                for &b in &genome_seq.sequence[start_idx..end_idx] {
+                    transcript_seq.push(b.to_ascii_uppercase() as char);
+                }
             }
         }
 
@@ -2176,19 +1889,13 @@ impl RefinementEngine {
             return Ok(Vec::new());
         }
 
-        // Reverse complement if on minus strand
         if strand == Strand::Reverse {
-            transcript_seq = reverse_complement(&transcript_seq);
+            transcript_seq = reverse_complement_str(&transcript_seq);
         }
 
-        // Find the longest ORF
-        let longest_orf = find_longest_orf(&transcript_seq);
-
-        if let Some((orf_start, orf_end)) = longest_orf {
-            // Check if ORF meets minimum length requirement
+        if let Some((orf_start, orf_end)) = find_longest_orf(&transcript_seq) {
             let orf_length = orf_end - orf_start;
             if orf_length < 150 {
-                // Minimum 50 amino acids
                 debug!(
                     "ORF too short for novel gene {}: {} bp",
                     gene_id, orf_length
@@ -2196,7 +1903,6 @@ impl RefinementEngine {
                 return Ok(Vec::new());
             }
 
-            // Convert transcript coordinates back to genomic coordinates
             let cds_regions =
                 self.transcript_to_genomic_coords(orf_start, orf_end, exons, strand)?;
 
@@ -2211,32 +1917,34 @@ impl RefinementEngine {
         }
     }
 
-    /// Convert transcript coordinates to genomic CDS regions
-    fn transcript_to_genomic_coords(
+    /// Convert 0-based half-open transcript ORF coordinates `[transcript_start, transcript_end)`
+    /// into 1-based inclusive genomic `CdsRegion`s with exact GFF3 phase values.
+    pub(crate) fn transcript_to_genomic_coords(
         &self,
         transcript_start: usize,
         transcript_end: usize,
         exons: &[Exon],
-        _strand: Strand,
-    ) -> Result<Vec<crate::types::CdsRegion>> {
-        use crate::types::CdsRegion;
+        strand: Strand,
+    ) -> Result<Vec<CdsRegion>> {
+        let mut sorted_exons: Vec<&Exon> = exons.iter().collect();
+        sorted_exons.sort_by_key(|e| e.start);
+
+        let iter: Vec<&Exon> = if strand == Strand::Reverse {
+            sorted_exons.into_iter().rev().collect()
+        } else {
+            sorted_exons
+        };
 
         let mut cds_regions = Vec::new();
-        let mut transcript_pos = 0;
-        let mut phase = 0u8;
+        let mut transcript_pos = 0usize;
+        let mut cum_cds_len = 0usize;
 
-        for exon in exons {
-            let exon_length = (exon.end - exon.start) as usize;
+        for exon in iter {
+            let exon_length = (exon.end - exon.start + 1) as usize;
             let exon_end_pos = transcript_pos + exon_length;
 
-            // Check if this exon overlaps with the ORF
             if transcript_pos < transcript_end && exon_end_pos > transcript_start {
-                let cds_start_in_exon = if transcript_pos < transcript_start {
-                    transcript_start - transcript_pos
-                } else {
-                    0
-                };
-
+                let cds_start_in_exon = transcript_start.saturating_sub(transcript_pos);
                 let cds_end_in_exon = if exon_end_pos > transcript_end {
                     transcript_end - transcript_pos
                 } else {
@@ -2244,9 +1952,17 @@ impl RefinementEngine {
                 };
 
                 if cds_start_in_exon < cds_end_in_exon {
-                    let genomic_start = exon.start + cds_start_in_exon as u64;
-                    let genomic_end = exon.start + cds_end_in_exon as u64;
+                    let (genomic_start, genomic_end) = if strand == Strand::Reverse {
+                        let g_end = exon.end - cds_start_in_exon as u64;
+                        let g_start = exon.end - (cds_end_in_exon - 1) as u64;
+                        (g_start, g_end)
+                    } else {
+                        let g_start = exon.start + cds_start_in_exon as u64;
+                        let g_end = exon.start + (cds_end_in_exon - 1) as u64;
+                        (g_start, g_end)
+                    };
 
+                    let phase = ((3 - (cum_cds_len % 3)) % 3) as u8;
                     cds_regions.push(CdsRegion {
                         start: genomic_start,
                         end: genomic_end,
@@ -2254,19 +1970,21 @@ impl RefinementEngine {
                         id: None,
                     });
 
-                    // Update phase for next CDS region
-                    let cds_length = (cds_end_in_exon - cds_start_in_exon) % 3;
-                    phase = (3 - (cds_length as u8 % 3)) % 3;
+                    cum_cds_len += cds_end_in_exon - cds_start_in_exon;
                 }
             }
 
             transcript_pos = exon_end_pos;
         }
 
+        if strand == Strand::Reverse {
+            cds_regions.reverse();
+        }
+
         Ok(cds_regions)
     }
 
-    /// Re-predict CDS in an extended transcript model
+    /// Re-predict CDS in a transcript model, requiring a valid complete ORF.
     fn re_predict_cds(
         &self,
         transcript: &mut Transcript,
@@ -2275,10 +1993,7 @@ impl RefinementEngine {
         strand: Strand,
         gene_id: &str,
     ) -> Result<bool> {
-        // Store original CDS for comparison
         let original_cds = transcript.cds_regions.clone();
-
-        // Extract the full transcript sequence from the extended exons
         let transcript_sequence =
             self.extract_transcript_sequence(transcript, genome, chromosome, strand)?;
 
@@ -2290,47 +2005,48 @@ impl RefinementEngine {
             return Ok(false);
         }
 
-        // Find the longest ORF in the extended transcript
-        let longest_orf = find_longest_orf(&transcript_sequence);
-
-        if let Some((orf_start, orf_end)) = longest_orf {
-            // Check if ORF meets minimum length requirement
+        if let Some((orf_start, orf_end)) = find_longest_orf(&transcript_sequence) {
             let orf_length = orf_end - orf_start;
             if orf_length < 150 {
-                // Minimum 50 amino acids
                 debug!(
                     "ORF too short for transcript {}: {} bp",
                     transcript.id, orf_length
                 );
-                // Keep original CDS if new ORF is too short
                 return Ok(false);
             }
 
-            // Convert transcript coordinates back to genomic coordinates
             let new_cds_regions =
                 self.transcript_to_genomic_coords(orf_start, orf_end, &transcript.exons, strand)?;
 
-            // Compare with original CDS
+            let mut candidate = transcript.clone();
+            candidate.cds_regions = new_cds_regions.clone();
+            let genetic_code = GeneticCode::standard();
+            let is_valid = validate_cds(&candidate, genome, chromosome, strand, &genetic_code)
+                .map(|r| r.is_valid)
+                .unwrap_or(false);
+            if !is_valid {
+                debug!(
+                    "Candidate CDS failed validation for transcript {}, keeping original",
+                    transcript.id
+                );
+                return Ok(false);
+            }
+
             let cds_changed = !cds_regions_equal(&original_cds, &new_cds_regions);
 
             if cds_changed {
-                // Calculate length difference
-                let original_length: u64 = original_cds.iter().map(|cds| cds.end - cds.start).sum();
-                let new_length: u64 = new_cds_regions.iter().map(|cds| cds.end - cds.start).sum();
-                let length_diff = (new_length as i64 - original_length as i64).abs() as u64;
-
-                // Only log meaningful changes (>= 10bp difference or >5% change)
-                let percent_change = if original_length > 0 {
-                    (length_diff * 100) / original_length
-                } else {
-                    100
-                };
+                let original_length: u64 =
+                    original_cds.iter().map(|cds| cds.end - cds.start + 1).sum();
+                let new_length: u64 = new_cds_regions
+                    .iter()
+                    .map(|cds| cds.end - cds.start + 1)
+                    .sum();
+                let length_diff = (new_length as i64 - original_length as i64).unsigned_abs();
+                let percent_change = (length_diff * 100)
+                    .checked_div(original_length)
+                    .unwrap_or(100);
 
                 if length_diff >= 10 || percent_change >= 5 {
-                    debug!("Significant CDS change for transcript {} in gene {}: {} bp → {} bp ({}bp diff)",
-                           transcript.id, gene_id, original_length, new_length, length_diff);
-
-                    // Log detailed change for significant changes only
                     log_gene_model_changes(
                         gene_id,
                         &transcript.id,
@@ -2340,29 +2056,22 @@ impl RefinementEngine {
                             original_length, new_length, length_diff, percent_change
                         ),
                     );
-                } else {
-                    debug!(
-                        "Minor CDS adjustment for transcript {}: {} bp → {} bp ({}bp diff)",
-                        transcript.id, original_length, new_length, length_diff
-                    );
                 }
 
-                // Update transcript with new CDS regardless of size
                 transcript.cds_regions = new_cds_regions;
             }
 
             Ok(cds_changed)
         } else {
             debug!(
-                "No valid ORF found in extended transcript {}",
+                "No valid complete ORF found in extended transcript {}",
                 transcript.id
             );
-            // Keep original CDS if no valid ORF found
             Ok(false)
         }
     }
 
-    /// Extract transcript sequence from exons
+    /// Extract uppercase transcript sequence from exons in 5' -> 3' transcription order.
     fn extract_transcript_sequence(
         &self,
         transcript: &Transcript,
@@ -2370,115 +2079,44 @@ impl RefinementEngine {
         chromosome: &str,
         strand: Strand,
     ) -> Result<String> {
-        let genome_seq = match genome.sequences.get(chromosome) {
-            Some(seq) => &seq.sequence,
-            None => {
-                debug!("Could not find chromosome sequence for {}", chromosome);
-                return Ok(String::new());
-            }
+        let Some(genome_seq) = genome.sequences.get(chromosome) else {
+            debug!("Could not find chromosome sequence for {}", chromosome);
+            return Ok(String::new());
         };
 
-        // Extract and concatenate exon sequences
-        let mut transcript_seq = String::new();
+        let mut sorted_exons: Vec<&Exon> = transcript.exons.iter().collect();
+        sorted_exons.sort_by_key(|e| e.start);
 
-        for exon in &transcript.exons {
-            let start_idx = (exon.start - 1) as usize; // Convert to 0-based
+        let mut transcript_seq = String::new();
+        for exon in sorted_exons {
+            if exon.start == 0 || exon.start > exon.end {
+                continue;
+            }
+            let start_idx = (exon.start - 1) as usize;
             let end_idx = exon.end as usize;
 
-            if end_idx <= genome_seq.len() && start_idx < end_idx {
-                let exon_seq = &genome_seq[start_idx..end_idx];
-                let exon_str = std::str::from_utf8(exon_seq).unwrap_or("");
-                transcript_seq.push_str(exon_str);
+            if end_idx <= genome_seq.sequence.len() && start_idx < end_idx {
+                for &b in &genome_seq.sequence[start_idx..end_idx] {
+                    transcript_seq.push(b.to_ascii_uppercase() as char);
+                }
             }
         }
 
-        // Reverse complement if on minus strand
         if strand == Strand::Reverse {
-            transcript_seq = reverse_complement(&transcript_seq);
+            transcript_seq = reverse_complement_str(&transcript_seq);
         }
 
         Ok(transcript_seq)
     }
-
-    /// Filter splice junctions based on strand bias
-    fn filter_splice_junctions_by_strand(
-        &self,
-        splice_junctions: &[SpliceJunction],
-        gene_strand: Strand,
-        strand_bias: StrandBias,
-    ) -> Vec<SpliceJunction> {
-        let original_count = splice_junctions.len();
-
-        let filtered_junctions = match strand_bias {
-            StrandBias::Unstranded => {
-                // For unstranded data, use all splice junctions
-                splice_junctions.to_vec()
-            }
-            StrandBias::ForwardStranded => {
-                // For forward-stranded data, only use junctions that match gene strand
-                splice_junctions
-                    .iter()
-                    .filter(|junction| {
-                        // For forward-stranded libraries, reads on the same strand as the gene are informative
-                        junction.strand == gene_strand || junction.strand == Strand::Unknown
-                    })
-                    .cloned()
-                    .collect()
-            }
-            StrandBias::ReverseStranded => {
-                // For reverse-stranded data, only use junctions from opposite strand
-                splice_junctions
-                    .iter()
-                    .filter(|junction| {
-                        // For reverse-stranded libraries, reads on the opposite strand are informative
-                        let opposite_strand = match gene_strand {
-                            Strand::Forward => Strand::Reverse,
-                            Strand::Reverse => Strand::Forward,
-                            Strand::Unknown => Strand::Unknown,
-                        };
-                        junction.strand == opposite_strand || junction.strand == Strand::Unknown
-                    })
-                    .cloned()
-                    .collect()
-            }
-        };
-
-        let filtered_count = filtered_junctions.len();
-        if original_count != filtered_count {
-            debug!(
-                "Strand filtering ({}) reduced splice junctions from {} to {} for gene strand {}",
-                strand_bias, original_count, filtered_count, gene_strand
-            );
-        }
-
-        filtered_junctions
-    }
-
-    /// Refine exon structure with strand bias awareness
-    fn refine_exon_structure_with_strand_bias(
-        &self,
-        transcript: &mut Transcript,
-        splice_junctions: &[SpliceJunction],
-        gene_id: &str,
-        genome: &Genome,
-        _gene_strand: Strand,
-        strand_bias: StrandBias,
-    ) -> Result<bool> {
-        debug!(
-            "Refining exon structure for transcript {} with strand bias: {}",
-            transcript.id, strand_bias
-        );
-
-        // Use the existing refine_exon_structure method with filtered junctions
-        self.refine_exon_structure(transcript, splice_junctions, gene_id, genome)
-    }
 }
 
-/// Result of UTR extension analysis
-#[derive(Debug, Default)]
-struct UtrExtensionResult {
-    five_prime_extended: bool,
-    three_prime_extended: bool,
+/// Check that every CDS region lies completely inside at least one exon.
+fn cds_regions_within_exons(cds_regions: &[CdsRegion], exons: &[Exon]) -> bool {
+    cds_regions.iter().all(|cds| {
+        exons
+            .iter()
+            .any(|exon| cds.start >= exon.start && cds.end <= exon.end)
+    })
 }
 
 /// Result of comprehensive UTR refinement analysis (extension + trimming)
@@ -2509,6 +2147,8 @@ impl RefinementSummary {
     }
 
     fn merge(&mut self, other: RefinementSummary) {
+        self.genes_processed += other.genes_processed;
+        self.genes_failed += other.genes_failed;
         self.transcripts_with_structure_changes += other.transcripts_with_structure_changes;
         self.transcripts_with_5utr_extension += other.transcripts_with_5utr_extension;
         self.transcripts_with_3utr_extension += other.transcripts_with_3utr_extension;
@@ -2520,165 +2160,233 @@ impl RefinementSummary {
 
 impl std::fmt::Display for RefinementSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f,
+        write!(
+            f,
             "Genes processed: {}, Failed: {}, Structure changes: {}, 5'UTR extensions: {}, 3'UTR extensions: {}, 5'UTR trims: {}, 3'UTR trims: {}",
-            self.genes_processed, self.genes_failed, self.transcripts_with_structure_changes,
-            self.transcripts_with_5utr_extension, self.transcripts_with_3utr_extension,
-            self.transcripts_with_5utr_trimming, self.transcripts_with_3utr_trimming
+            self.genes_processed,
+            self.genes_failed,
+            self.transcripts_with_structure_changes,
+            self.transcripts_with_5utr_extension,
+            self.transcripts_with_3utr_extension,
+            self.transcripts_with_5utr_trimming,
+            self.transcripts_with_3utr_trimming
         )
     }
 }
 
-/// Find the longest open reading frame in a DNA sequence
-fn find_longest_orf(sequence: &str) -> Option<(usize, usize)> {
+/// Find the longest complete stopped ORF (`ATG` ... `TAA`/`TAG`/`TGA`, case-insensitive).
+/// Returns 0-based half-open coordinates `[start, end)` including the stop codon.
+pub(crate) fn find_longest_orf(sequence: &str) -> Option<(usize, usize)> {
     let seq_bytes = sequence.as_bytes();
     let mut longest_orf = None;
     let mut max_length = 0;
 
-    // Check all three reading frames
     for frame in 0..3 {
-        let mut start_pos = None;
+        let mut start_pos: Option<usize> = None;
 
-        for i in (frame..seq_bytes.len().saturating_sub(2)).step_by(3) {
-            if i + 2 >= seq_bytes.len() {
-                break;
-            }
-            let codon = &seq_bytes[i..i + 3];
+        let mut i = frame;
+        while i + 3 <= seq_bytes.len() {
+            let codon = [
+                seq_bytes[i].to_ascii_uppercase(),
+                seq_bytes[i + 1].to_ascii_uppercase(),
+                seq_bytes[i + 2].to_ascii_uppercase(),
+            ];
 
-            // Start codon (ATG)
-            if codon == b"ATG" && start_pos.is_none() {
+            if start_pos.is_none() && &codon == b"ATG" {
                 start_pos = Some(i);
-            }
-
-            // Stop codons (TAA, TAG, TGA)
-            if (codon == b"TAA" || codon == b"TAG" || codon == b"TGA") && start_pos.is_some() {
-                let start = start_pos.unwrap();
-                let length = i - start;
-
-                if length > max_length {
-                    max_length = length;
-                    longest_orf = Some((start, i + 3)); // Include stop codon
+            } else if let Some(start) = start_pos {
+                if matches!(&codon, b"TAA" | b"TAG" | b"TGA") {
+                    let length = (i + 3) - start;
+                    if length > max_length {
+                        max_length = length;
+                        longest_orf = Some((start, i + 3));
+                    }
+                    start_pos = None;
                 }
-
-                start_pos = None;
             }
-        }
 
-        // Handle ORF that extends to end of sequence
-        if let Some(start) = start_pos {
-            let length = seq_bytes.len() - start;
-            if length > max_length {
-                max_length = length;
-                longest_orf = Some((start, seq_bytes.len()));
-            }
+            i += 3;
         }
     }
 
     longest_orf
 }
 
-/// Reverse complement a DNA sequence
-fn reverse_complement(sequence: &str) -> String {
-    sequence
-        .chars()
-        .rev()
-        .map(|c| match c.to_ascii_uppercase() {
-            'A' => 'T',
-            'T' => 'A',
-            'G' => 'C',
-            'C' => 'G',
-            'N' => 'N',
-            _ => c,
-        })
-        .collect()
-}
-
 /// Compare two sets of CDS regions for equality
-fn cds_regions_equal(cds1: &[crate::types::CdsRegion], cds2: &[crate::types::CdsRegion]) -> bool {
+fn cds_regions_equal(cds1: &[CdsRegion], cds2: &[CdsRegion]) -> bool {
     if cds1.len() != cds2.len() {
         return false;
     }
 
-    // Sort both by start position for comparison
     let mut sorted_cds1 = cds1.to_vec();
     let mut sorted_cds2 = cds2.to_vec();
     sorted_cds1.sort_by_key(|cds| cds.start);
     sorted_cds2.sort_by_key(|cds| cds.start);
 
-    // Compare each CDS region
-    for (c1, c2) in sorted_cds1.iter().zip(sorted_cds2.iter()) {
-        if c1.start != c2.start || c1.end != c2.end {
-            return false;
-        }
-    }
-
-    true
+    sorted_cds1
+        .iter()
+        .zip(sorted_cds2.iter())
+        .all(|(c1, c2)| c1.start == c2.start && c1.end == c2.end)
 }
 
-/// Validate splice site motifs for a splice junction
-fn validate_splice_sites(
+/// Validate canonical paired intron splice-site dinucleotides (`GT-AG`, `GC-AG`, `AT-AC`).
+/// `donor_pos` is the 1-based last base of the left exon; `acceptor_pos` is the 1-based first base of the right exon.
+pub(crate) fn validate_splice_sites(
     donor_pos: u64,
     acceptor_pos: u64,
     strand: Strand,
     chromosome: &str,
     genome: &Genome,
 ) -> bool {
-    let genome_seq = match genome.sequences.get(chromosome) {
-        Some(seq) => &seq.sequence,
-        None => return false,
+    let Some(seq) = genome.sequences.get(chromosome) else {
+        return false;
     };
+    let genome_seq = &seq.sequence;
 
-    // Convert to 0-based coordinates
-    let donor_idx = (donor_pos - 1) as usize;
-    let acceptor_idx = (acceptor_pos - 1) as usize;
-
-    // Check bounds
-    if donor_idx + 2 >= genome_seq.len() || acceptor_idx < 2 {
+    // Require at least a 4-bp intron so donor and acceptor dinucleotides do not overlap.
+    if donor_pos == 0 || acceptor_pos < donor_pos.saturating_add(5) {
         return false;
     }
 
+    let left_start = donor_pos as usize; // 0-based index of (donor_pos + 1) = first base of intron
+    let right_start = (acceptor_pos - 3) as usize; // 0-based index of (acceptor_pos - 2)
+
+    if left_start + 2 > genome_seq.len() || right_start + 2 > genome_seq.len() {
+        return false;
+    }
+
+    let left = [
+        genome_seq[left_start].to_ascii_uppercase(),
+        genome_seq[left_start + 1].to_ascii_uppercase(),
+    ];
+    let right = [
+        genome_seq[right_start].to_ascii_uppercase(),
+        genome_seq[right_start + 1].to_ascii_uppercase(),
+    ];
+
     match strand {
-        Strand::Forward => {
-            // For forward strand: donor site should be GT, acceptor site should be AG
-            let donor_motif = get_sequence_at_position(genome_seq, donor_idx, 2);
-            let acceptor_motif = get_sequence_at_position(genome_seq, acceptor_idx - 2, 2);
-
-            // Check canonical splice sites
-            is_valid_donor_site(&donor_motif) && is_valid_acceptor_site(&acceptor_motif)
-        }
-        Strand::Reverse => {
-            // For reverse strand: coordinates are flipped
-            // Donor site (3' end of intron) should be AC, acceptor site (5' end) should be CT
-            let donor_motif = get_sequence_at_position(genome_seq, donor_idx - 2, 2);
-            let acceptor_motif = get_sequence_at_position(genome_seq, acceptor_idx, 2);
-
-            // Reverse complement to get the actual motifs
-            let donor_rc = reverse_complement(&donor_motif);
-            let acceptor_rc = reverse_complement(&acceptor_motif);
-
-            is_valid_donor_site(&acceptor_rc) && is_valid_acceptor_site(&donor_rc)
-        }
-        Strand::Unknown => false, // Cannot validate unknown strand
+        Strand::Forward => matches!(
+            (left, right),
+            ([b'G', b'T'], [b'A', b'G'])
+                | ([b'G', b'C'], [b'A', b'G'])
+                | ([b'A', b'T'], [b'A', b'C'])
+        ),
+        Strand::Reverse => matches!(
+            (left, right),
+            ([b'C', b'T'], [b'A', b'C'])
+                | ([b'C', b'T'], [b'G', b'C'])
+                | ([b'G', b'T'], [b'A', b'T'])
+        ),
+        Strand::Unknown => false,
     }
 }
 
-/// Get sequence at a specific position
-fn get_sequence_at_position(genome_seq: &[u8], start: usize, length: usize) -> String {
-    if start + length > genome_seq.len() {
-        return String::new();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::GenomeSequence;
+
+    #[test]
+    fn test_transcript_to_genomic_coords_forward_and_reverse_phases() {
+        let engine = RefinementEngine::new(RefinementConfig::default());
+        // Exons: 10..=14 (5 bp), 25..=33 (9 bp) => total transcript len 14 bp
+        let exons = vec![
+            Exon {
+                id: None,
+                start: 10,
+                end: 14,
+            },
+            Exon {
+                id: None,
+                start: 25,
+                end: 33,
+            },
+        ];
+
+        // Forward ORF [1, 13) => 12 bp: exon1 11..=14 (4 bp, phase 0), exon2 25..=32 (8 bp, phase 2)
+        let fwd = engine
+            .transcript_to_genomic_coords(1, 13, &exons, Strand::Forward)
+            .unwrap();
+        assert_eq!(fwd.len(), 2);
+        assert_eq!((fwd[0].start, fwd[0].end, fwd[0].phase), (11, 14, Some(0)));
+        assert_eq!((fwd[1].start, fwd[1].end, fwd[1].phase), (25, 32, Some(2)));
+
+        // Reverse ORF [2, 14) => 12 bp in reverse transcript order:
+        // exon2 (25..=33, len 9) -> positions 0..9 -> ORF takes 2..9 => genomic 25..=31 (7 bp, phase 0)
+        // exon1 (10..=14, len 5) -> positions 9..14 -> ORF takes 9..14 => genomic 10..=14 (5 bp, phase 2)
+        // Returned in ascending genomic order: [exon1, exon2]
+        let rev = engine
+            .transcript_to_genomic_coords(2, 14, &exons, Strand::Reverse)
+            .unwrap();
+        assert_eq!(rev.len(), 2);
+        assert_eq!((rev[0].start, rev[0].end, rev[0].phase), (10, 14, Some(2)));
+        assert_eq!((rev[1].start, rev[1].end, rev[1].phase), (25, 31, Some(0)));
     }
 
-    std::str::from_utf8(&genome_seq[start..start + length])
-        .unwrap_or("")
-        .to_uppercase()
-}
+    #[test]
+    fn test_find_longest_orf_case_insensitive_and_requires_stop() {
+        // Lowercase complete stopped ORF (9 bp) vs longer unstopped trailing ATG (15 bp)
+        let seq = "ccatgggttaacccatggaaacccggg";
+        assert_eq!(find_longest_orf(seq), Some((2, 11)));
+        // Unstopped sequence returns None
+        assert_eq!(find_longest_orf("atggcagaaggg"), None);
+    }
 
-/// Check if a sequence is a valid donor site (GT, GC, or AT)
-fn is_valid_donor_site(motif: &str) -> bool {
-    matches!(motif, "GT" | "GC" | "AT")
-}
+    #[test]
+    fn test_validate_splice_sites_canonical_pairs_both_strands() {
+        let mut seq = vec![b'a'; 50];
+        // Intron 11..=20 (donor_pos = 10, acceptor_pos = 21)
+        seq[10..12].copy_from_slice(b"gt");
+        seq[18..20].copy_from_slice(b"ag");
+        let mut genome = Genome::new();
+        genome.add_sequence(GenomeSequence {
+            id: "chr1".to_string(),
+            description: None,
+            sequence: seq.clone(),
+        });
+        assert!(validate_splice_sites(
+            10,
+            21,
+            Strand::Forward,
+            "chr1",
+            &genome
+        ));
+        assert!(!validate_splice_sites(
+            10,
+            21,
+            Strand::Reverse,
+            "chr1",
+            &genome
+        ));
 
-/// Check if a sequence is a valid acceptor site (AG or AC)
-fn is_valid_acceptor_site(motif: &str) -> bool {
-    matches!(motif, "AG" | "AC")
+        // Invalid mixed pair GT-AC must be rejected
+        seq[18..20].copy_from_slice(b"ac");
+        genome.sequences.get_mut("chr1").unwrap().sequence = seq.clone();
+        assert!(!validate_splice_sites(
+            10,
+            21,
+            Strand::Forward,
+            "chr1",
+            &genome
+        ));
+
+        // Reverse canonical CT-AC (RC of GT-AG)
+        seq[10..12].copy_from_slice(b"ct");
+        seq[18..20].copy_from_slice(b"ac");
+        genome.sequences.get_mut("chr1").unwrap().sequence = seq;
+        assert!(validate_splice_sites(
+            10,
+            21,
+            Strand::Reverse,
+            "chr1",
+            &genome
+        ));
+        assert!(!validate_splice_sites(
+            10,
+            21,
+            Strand::Forward,
+            "chr1",
+            &genome
+        ));
+    }
 }
