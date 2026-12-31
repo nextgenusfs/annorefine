@@ -73,11 +73,14 @@ nav:
   - Home: index.md
   - User Guide:
     - Installation: guide/installation.md
-    - BAM to Hints: guide/bam2hints.md
+    - Read Alignment: guide/alignment.md
+    - De Novo Gene Prediction: guide/denovo.md
     - UTR Refinement: guide/utrs.md
+    - BAM to Hints: guide/bam2hints.md
+    - Example Workflows: guide/examples.md
     - Python API: guide/python.md
   - API Reference:
-    - Overview: api/overview.md
+    - CLI Reference: api/overview.md
     - Python Functions: api/functions.md
 
 extra:
@@ -87,5 +90,5 @@ extra:
     - icon: fontawesome/brands/python
       link: https://pypi.org/project/annorefine/
 
-copyright: Copyright &copy; 2025 Jon Palmer
+copyright: Copyright &copy; 2025-2026 Jon Palmer
 

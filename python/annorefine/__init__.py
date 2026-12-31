@@ -31,6 +31,14 @@ Example usage:
         threads=8
     )
     
+    # De novo gene prediction (pass long_reads=True for ONT BAMs)
+    denovo_res = annorefine.denovo(
+        fasta_file="genome.fasta",
+        bam_file="ont.bam",
+        output_file="denovo_ont.gff3",
+        long_reads=True,
+    )
+
     print(f"Processed {result['genes_processed']} genes")
     print(f"Found {result['novel_genes_detected']} novel genes")
 """
@@ -112,7 +120,7 @@ def refine(
         validate_splice_sites: Validate canonical splice sites
         strand_bias_threshold: Threshold for detecting stranded RNA-seq (0.5-1.0)
         max_reads_for_strand_detection: Maximum reads to sample for strand detection
-        library_type: Library strandedness ("auto", "FR", "RF", "UU", default: "auto")
+        library_type: Library strandedness ("auto", "F", "R", "U", "FR", "RF", "UU", default: "auto")
         contig_map: Dictionary mapping GFF3 contig names to BAM contig names (default: None)
         threads: Number of threads (None for auto-detect, uses custom thread pool)
 
@@ -275,10 +283,11 @@ def bam2hints(
     Args:
         bam_file: Path to input BAM file (must be sorted and indexed if using contig/region filtering)
         output_file: Path for output GFF hints file
-        library_type: Library strandedness specification. Options: "FR", "RF", "UU"
+        library_type: Library strandedness specification. Options: "FR", "RF", "UU", "F", "R", "U"
                      FR = paired-end forward/reverse (fr-secondstrand)
                      RF = paired-end reverse/forward (fr-firststrand)
                      UU = paired-end unstranded
+                     F = single-end forward, R = single-end reverse, U = single-end unstranded
         priority: Priority of hint group (default: 4)
         max_gap_len: Gaps at most this length are simply closed (default: 14)
         min_intron_len: Minimum intron length (default: 32)
@@ -311,6 +320,7 @@ def bam2hints(
         >>> result = annorefine.bam2hints(
         ...     bam_file="alignments.bam",
         ...     output_file="hints.gff",
+        ...     library_type="RF",
         ...     priority=5,
         ...     source="RNA",
         ...     splice_sites_on=True
@@ -321,6 +331,7 @@ def bam2hints(
         >>> result = annorefine.bam2hints(
         ...     bam_file="alignments.bam",
         ...     output_file="contig1_hints.gff",
+        ...     library_type="RF",
         ...     contig="contig_1",
         ...     introns_only=True
         ... )
@@ -329,6 +340,7 @@ def bam2hints(
         >>> result = annorefine.bam2hints(
         ...     bam_file="alignments.bam",
         ...     output_file="region_hints.gff",
+        ...     library_type="RF",
         ...     region=("chr1", 1000, 50000)
         ... )
     """

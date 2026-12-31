@@ -1,96 +1,86 @@
 # BAM to Hints Conversion
 
-AnnoRefine converts RNA-seq BAM alignments to hints format for Augustus and GeneMark gene predictors.
+`bam2hints` extracts evidence from RNA-seq BAM alignments and writes hints in GFF format for **Augustus** and **GeneMark**.
 
-## Overview
-
-The `bam2hints` command extracts evidence from RNA-seq alignments and generates hints in GFF format. These hints guide gene prediction tools to improve accuracy.
+Before running `bam2hints`, prepare a coordinate-sorted, indexed BAM file (see the [Read Alignment Guide](alignment.md)). For compact fungal genomes, set `-M 5000` (`--maxintronlen 5000`) to match your aligner's intron limit.
 
 ## Hint Types
 
-AnnoRefine generates several types of hints:
-
 - **intron**: Splice junctions (gaps in alignments)
-- **exon**: Internal exons (flanked by introns on both sides)
-- **exonpart**: Terminal exons (first/last in transcript)
-- **dss**: Donor splice sites (GT dinucleotides)
-- **ass**: Acceptor splice sites (AG dinucleotides)
+- **exon**: Internal exons (flanked by introns on both sides; enabled with `-x` / `--exonhints`)
+- **exonpart**: Terminal/partial exons (enabled with `-x` / `--exonhints`)
+- **dss**: Donor splice sites (auto-enabled unless `-I` / `--intronsonly`, or forced with `-S` / `--ssOn`)
+- **ass**: Acceptor splice sites (auto-enabled unless `-I` / `--intronsonly`, or forced with `-S` / `--ssOn`)
 
 ## Command Line Usage
 
 ### Basic Usage
 
-```bash
-annorefine bam2hints \
-    --input alignments.bam \
-    --output hints.gff \
-    --stranded RF
-```
-
-### Common Options
+Note that the input BAM flag is `-i` / `--bam` (and `--stranded` is required):
 
 ```bash
 annorefine bam2hints \
-    --input alignments.bam \
-    --output hints.gff \
+    -i rnaseq.bam \
+    -o hints.gff \
     --stranded RF \
-    --threads 4 \
-    --priority 4 \
-    --source E
+    -t 4
 ```
 
 ### Library Strandedness
 
-The `--stranded` parameter is **required** and specifies the library type:
+Valid values for `--stranded` are:
 
-- **FR**: Paired-end forward/reverse (fr-secondstrand)
-- **RF**: Paired-end reverse/forward (fr-firststrand) - most common for Illumina TruSeq
-- **UU**: Paired-end unstranded
+- **Paired-end**: `RF` (fr-firststrand / Illumina TruSeq dUTP), `FR` (fr-secondstrand), `UU` (unstranded)
+- **Single-end**: `F` (forward / sense), `R` (reverse / antisense), `U` (unstranded)
 
-!!! tip "Determining Strandedness"
-    If you're unsure of your library type, check your sequencing protocol documentation.
-    Most modern Illumina RNA-seq libraries use RF (dUTP method).
+See the [strandedness cheat sheet](alignment.md#library-strandedness-cheat-sheet) if you are unsure which option matches your library.
 
-### Introns Only (for GeneMark)
-
-GeneMark typically only uses intron hints:
+### Include Exon & Exonpart Hints (Augustus)
 
 ```bash
 annorefine bam2hints \
-    --input alignments.bam \
-    --output genemark_hints.gff \
+    -i rnaseq.bam \
+    -o augustus_hints.gff \
     --stranded RF \
-    --intronsonly
-```
-
-### Per-Contig Processing
-
-For parallel processing of large genomes:
-
-```bash
-# Process a single contig
-annorefine bam2hints \
-    --input alignments.bam \
-    --output chr1_hints.gff \
-    --stranded RF \
-    --contig chr1
-```
-
-### Advanced Options
-
-```bash
-annorefine bam2hints \
-    --input alignments.bam \
-    --output hints.gff \
-    --stranded RF \
-    --min-intron-len 32 \
-    --max-intron-len 350000 \
-    --min-end-block-len 8 \
-    --max-gap-len 14 \
+    --exonhints \
     --priority 4 \
     --source E \
-    --threads 8
+    -t 4
 ```
+
+### Introns Only (GeneMark)
+
+```bash
+annorefine bam2hints \
+    -i rnaseq.bam \
+    -o genemark_hints.gff \
+    --stranded RF \
+    --intronsonly \
+    -t 4
+```
+
+### Fungal & Quality Filtering Options
+
+```bash
+annorefine bam2hints \
+    -i rnaseq.bam \
+    -o hints.gff \
+    --stranded RF \
+    --minintronlen 32 \
+    --maxintronlen 5000 \
+    --MinEndBlockLen 8 \
+    --maxgaplen 14 \
+    --maxQgaplen 5 \
+    --min-mapq 20 \
+    --filter-multimappers \
+    --remove_redundant \
+    --priority 4 \
+    --source E \
+    -t 8
+```
+
+!!! note "Per-Contig, Region, and Contig Mapping"
+    Filtering to a single contig (`contig=`), genomic region (`region=`), or renaming contigs (`contig_map=`) is provided in the **Python API** (`annorefine.bam2hints(...)`) rather than as CLI flags.
 
 ## Python API Usage
 
@@ -100,142 +90,133 @@ annorefine bam2hints \
 import annorefine
 
 result = annorefine.bam2hints(
-    bam_file="alignments.bam",
+    bam_file="rnaseq.bam",
     output_file="hints.gff",
-    library_type="RF"
+    library_type="RF",
+    threads=4,
 )
 
-print(f"Generated {result['total_hints_generated']} hints")
+print(
+    f"Processed {result['alignments_processed']} alignments -> "
+    f"{result['total_hints_generated']} hints in {result['output_file']}"
+)
 ```
 
-### With Options
+### With Filtering and Intron Limits
 
 ```python
 result = annorefine.bam2hints(
-    bam_file="alignments.bam",
+    bam_file="rnaseq.bam",
     output_file="hints.gff",
     library_type="RF",
     priority=4,
     source="E",
-    threads=4,
     min_intron_len=32,
-    max_intron_len=350000
+    max_intron_len=5000,
+    min_mapping_quality=20,
+    filter_multimappers=True,
+    remove_redundant=True,
+    threads=4,
 )
 ```
 
-### Introns Only
+### Introns Only (GeneMark)
 
 ```python
 result = annorefine.bam2hints(
-    bam_file="alignments.bam",
+    bam_file="rnaseq.bam",
     output_file="genemark_hints.gff",
     library_type="RF",
-    introns_only=True
+    introns_only=True,
+    threads=4,
 )
 ```
 
-### Per-Contig Processing
+### Per-Contig, Region Filtering, and Contig Renaming
 
 ```python
 # Process a single contig
 result = annorefine.bam2hints(
-    bam_file="alignments.bam",
+    bam_file="rnaseq.bam",
     output_file="chr1_hints.gff",
     library_type="RF",
-    contig="chr1"
+    contig="chr1",
 )
 
-# Or process a specific region
+# Process a specific region (1-based start, end)
 result = annorefine.bam2hints(
-    bam_file="alignments.bam",
+    bam_file="rnaseq.bam",
     output_file="region_hints.gff",
     library_type="RF",
-    region=("chr1", 1000000, 2000000)
+    region=("chr1", 1000000, 2000000),
 )
-```
 
-### Contig Name Mapping
-
-Rename contigs in the output (useful for converting between naming conventions):
-
-```python
-# Define contig name mapping
-contig_map = {
-    'NC_000001.11': 'chr1',
-    'NC_000002.12': 'chr2',
-    'NC_000003.12': 'chr3',
-    # ... etc
-}
-
-# Generate hints with renamed contigs
+# Rename contigs in output (e.g., RefSeq -> simplified names)
 result = annorefine.bam2hints(
-    bam_file="alignments.bam",
-    output_file="hints.gff",
+    bam_file="rnaseq.bam",
+    output_file="hints_renamed.gff",
     library_type="RF",
-    contig_map=contig_map
+    contig_map={"NC_000001.11": "chr1", "NC_000002.12": "chr2"},
+    threads=4,
 )
-
-# Contigs in the map will be renamed in the output
-# Contigs not in the map will keep their original names
 ```
 
-## Joining Hints from Multiple Sources
+## Joining and Filtering Hints (Python API)
 
-After generating hints from different sources (BAM, proteins, transcripts), join them:
+Combine hints generated from RNA-seq with protein or transcript hints:
 
 ```python
 import annorefine
 
-# Join hints from multiple sources
-result = annorefine.join_hints(
-    input_files=[
-        "bam_hints.gff",
-        "protein_hints.gff",
-        "transcript_hints.gff"
-    ],
-    output_file="joined_hints.gff"
+# Merge hints from multiple sources
+joined = annorefine.join_hints(
+    input_files=["bam_hints.gff", "protein_hints.gff", "transcript_hints.gff"],
+    output_file="augustus_hints.gff",
+)
+print(f"Merged {joined['total_input_hints']} into {joined['output_hints']} hints")
+
+# Create intron-only hints for GeneMark
+gm = annorefine.join_hints(
+    input_files=["bam_hints.gff", "protein_hints.gff"],
+    output_file="genemark_hints.gff",
+    introns_only=True,
 )
 
-print(f"Merged {result['total_input_hints']} hints into {result['output_hints']}")
-```
-
-### Create GeneMark Hints
-
-```python
-# Join and filter to introns only for GeneMark
-result = annorefine.join_hints(
-    input_files=[
-        "bam_hints.gff",
-        "protein_hints.gff"
-    ],
-    output_file="genemark_hints.gff",
-    introns_only=True
+# Keep only high-support introns
+filtered = annorefine.filter_hints(
+    input_file="augustus_hints.gff",
+    output_file="strong_introns.gff",
+    hint_types=["intron"],
+    min_multiplicity=5,
 )
 ```
 
 ## Output Format
 
-The output is in GFF format compatible with Augustus and GeneMark:
+Hints are written in GFF format compatible with Augustus and GeneMark:
 
 ```
-# Generated by AnnoRefine v2025.9.18
-# Command: bam2hints --input alignments.bam --output hints.gff --stranded RF
-# Library type: RF
-# Introns only: false
-chr1	b2h	intron	1000	2000	0	+	.	mult=15;pri=4;src=E;
-chr1	b2h	exon	2001	2500	0	+	.	mult=10;pri=4;src=E;
+# gene model hints generated by annorefine bam2hints
+# Input BAM file: rnaseq.bam
+# Configuration: priority=4, source=E, introns_only=false, max_coverage=0
+# Format: seqname	source	feature	start	end	score	strand	frame	attributes
+chr1	b2h	intron	1000	2000	0	+	.	mult=15;pri=4;src=E
+chr1	b2h	dss	1000	1000	0	+	.	mult=15;pri=4;src=E
+chr1	b2h	ass	2000	2000	0	+	.	mult=15;pri=4;src=E
+chr1	b2h	exon	2001	2500	0	+	.	mult=10;pri=4;src=E
 ```
+
+(`mult=` is omitted when multiplicity is 1.)
 
 ## Performance Tips
 
-1. **Use multiple threads**: Set `--threads` to match your CPU cores
-2. **Process by contig**: For very large genomes, process contigs in parallel
-3. **Index your BAM**: Ensure BAM files are indexed (`.bai` file present)
-4. **Filter by region**: Use `--contig` or region filtering for targeted analysis
+1. **Use multiple threads**: Pass `-t` / `--threads` on indexed BAMs to stream chromosomes in parallel.
+2. **Keep BAMs indexed**: Parallel execution and Python `contig=`/`region=` filtering require a `.bai` index.
+3. **Memory planning**: `bam2hints` aggregates hints across the BAM before sorting/writing (~2.1 GiB RSS on 9.7M *N. crassa* alignments). For very large genomes, process contigs individually via the Python API `contig=` parameter and combine them with `join_hints()`.
+4. **Long-read BAMs**: `minimap2` splice-aligned BAMs can also be passed to `bam2hints`, typically with `--stranded U` (or `--stranded F` for Direct RNA) and `--maxintronlen 5000` for fungi.
 
 ## Next Steps
 
-- [Join and filter hints](python.md)
-- [Use hints with Augustus](../api/overview.md)
-- [Integrate with funannotate2](python.md)
-
+- [CLI Reference](../api/overview.md) — Every flag for `bam2hints`, `utrs`, and `denovo`
+- [Python API Guide](python.md) — Full `funannotate2`-style workflow examples
+- [Example Workflows](examples.md) — *N. crassa* NC12 walkthrough

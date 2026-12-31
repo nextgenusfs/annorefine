@@ -2,118 +2,92 @@
 
 ## Requirements
 
-- Python 3.9 or later
-- pip package manager
+- **Python**: 3.9 or later (for the Python package and `pip` install)
+- **Operating System**: Linux (x86_64/arm64), macOS, or Windows (via WSL2)
+- **External tools (optional, for preparing BAM inputs)**: `samtools` plus an RNA-seq aligner such as `hisat2`, `STAR`, or `minimap2` (see the [Read Alignment Guide](alignment.md))
 
-## Install from PyPI
-
-The easiest way to install AnnoRefine is from PyPI:
+## Install from PyPI (Recommended)
 
 ```bash
 pip install annorefine
 ```
 
-This will install both the command-line tools and Python bindings.
+This installs both the `annorefine` command-line executable and the Python bindings, with no extra Python runtime dependencies.
 
-## Install from Source
+## Install Standalone Binary
 
-To install from source (for development or latest features):
+Prebuilt release binaries can be downloaded from [GitHub Releases](https://github.com/nextgenusfs/annorefine/releases).
+
+## Build from Source
+
+To build from source (for development or unreleased features):
 
 ```bash
-# Clone the repository
 git clone https://github.com/nextgenusfs/annorefine.git
 cd annorefine
 
 # Install Rust (if not already installed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# Install maturin for building Python extensions
+# Build the standalone Rust CLI binary
+cargo build --release
+# Binary is at ./target/release/annorefine
+
+# Or build and install the Python package (includes the CLI)
 pip install maturin
-
-# Build and install in development mode
-maturin develop --release
-
-# Or build a wheel
-maturin build --release
-pip install target/wheels/annorefine-*.whl
+maturin develop --release --features python
 ```
 
 ## Verify Installation
 
-Check that AnnoRefine is installed correctly:
-
 ```bash
-# Check command-line tool
+# Check command-line tool and available subcommands
 annorefine --version
+annorefine --help
 
 # Check Python bindings
 python -c "import annorefine; print(annorefine.version())"
 ```
 
-## Dependencies
-
-AnnoRefine has minimal dependencies:
-
-- **Rust dependencies** (automatically handled during build):
-  - rust-htslib for BAM file processing
-  - rayon for parallel processing
-  - clap for command-line interface
-
-- **Python dependencies** (automatically installed):
-  - No additional Python dependencies required!
-
 ## System Requirements
 
-- **Memory**: Depends on genome size and BAM file size. Typically 2-8 GB for most genomes.
-- **Disk Space**: Minimal, but ensure sufficient space for output files.
-- **CPU**: Multi-core recommended for parallel processing (use `--threads` option).
-
-## Platform Support
-
-AnnoRefine is tested on:
-
-- Linux (Ubuntu 20.04+, CentOS 7+)
-- macOS (10.15+)
-- Windows (via WSL2)
+- **Memory**: Streaming locus-by-locus processing keeps `denovo` and `utrs` memory very low (typically **< 200 MiB** on ~40 Mb fungal genomes). `bam2hints` aggregates hints in memory before sorting and writing (e.g., ~2.1 GiB on 9.7M alignments).
+- **Disk Space**: Ensure space for your sorted/indexed input BAM and output GFF/GFF3 files.
+- **CPU**: Multi-core recommended; pass `-t` / `--threads` to control parallelism.
 
 ## Troubleshooting
 
 ### Build Errors
 
-If you encounter build errors when installing from source:
+If building from source fails:
 
 1. Ensure Rust is up to date:
    ```bash
    rustup update
    ```
 
-2. Ensure you have required system libraries:
+2. Install required C build libraries for `htslib` / `openssl`:
    ```bash
    # Ubuntu/Debian
-   sudo apt-get install build-essential libssl-dev pkg-config
-   
+   sudo apt-get install -y build-essential libssl-dev pkg-config zlib1g-dev libbz2-dev liblzma-dev libcurl4-openssl-dev
+
    # macOS
    brew install openssl pkg-config
    ```
 
 ### Import Errors
 
-If you get import errors in Python:
+If Python cannot import `annorefine`:
 
-1. Ensure the package is installed:
-   ```bash
-   pip list | grep annorefine
-   ```
-
-2. Try reinstalling:
-   ```bash
-   pip uninstall annorefine
-   pip install annorefine
-   ```
+```bash
+pip list | grep annorefine
+pip install --force-reinstall annorefine
+```
 
 ## Next Steps
 
-- [BAM to Hints Guide](bam2hints.md) - Learn how to convert BAM files to hints
-- [UTR Refinement Guide](utrs.md) - Learn how to refine UTRs
-- [Python API Guide](python.md) - Learn how to use the Python API
-
+- [Read Alignment Guide](alignment.md) — Align Illumina or ONT reads into sorted, indexed BAMs
+- [De Novo Gene Prediction](denovo.md) — Predict coding gene models from short-read or ONT BAMs
+- [UTR Refinement](utrs.md) — Extend and trim UTRs on existing annotations
+- [BAM to Hints](bam2hints.md) — Generate hints for Augustus and GeneMark
+- [Example Workflows](examples.md) — Complete *N. crassa* and *A. niger* walkthroughs
