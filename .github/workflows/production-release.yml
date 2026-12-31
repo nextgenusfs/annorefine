@@ -189,26 +189,22 @@ jobs:
           git push origin "$TAG"
 
   build-wheels-linux:
-    name: Build Linux wheels
+    name: Build Linux wheel and binary (abi3)
     needs: [validate-tag, create-tag]
     if: always() && needs.validate-tag.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped')
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13']
 
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate-tag.outputs.tag }}
 
-      - name: Build wheels in manylinux container
+      - name: Build wheel in manylinux container
         uses: PyO3/maturin-action@v1
         with:
           target: x86_64
           manylinux: 2_28
-          args: --release --out dist --features python -i python${{ matrix.python-version }}
+          args: --release --out dist --features python -i python3.11
           before-script-linux: |
             # Install dependencies needed for building in the manylinux container
             # - openssl-devel: for OpenSSL support
@@ -219,28 +215,67 @@ jobs:
             export LIBCLANG_PATH=$(find /usr/lib* -name "libclang.so*" 2>/dev/null | head -1 | xargs dirname)
             echo "LIBCLANG_PATH set to: $LIBCLANG_PATH"
             # Build the Rust binary inside the container
-            python build.py || true
+            python build.py
           rust-toolchain: stable
         env:
           # Tell openssl-sys to use the system OpenSSL instead of building from source
           OPENSSL_NO_VENDOR: "1"
 
-      - name: Upload wheels
+      - name: Verify abi3 wheel and prepare standalone binary
+        run: |
+          ls -la dist/
+          test "$(find dist -maxdepth 1 -name '*-cp39-abi3-*.whl' | wc -l)" -eq 1
+          cp annorefine.data/scripts/annorefine annorefine-linux-x86_64
+          chmod +x annorefine-linux-x86_64
+          ./annorefine-linux-x86_64 --version
+
+      - name: Set up Python 3.10 for smoke test
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Smoke-test wheel on Python 3.10
+        run: |
+          rm -rf .test-venv-310
+          python -m venv .test-venv-310
+          .test-venv-310/bin/python -m pip install --upgrade pip
+          .test-venv-310/bin/python -m pip install dist/*.whl
+          .test-venv-310/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-310/bin/annorefine --version
+          rm -rf .test-venv-310
+
+      - name: Set up Python 3.13 for smoke test
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Smoke-test wheel on Python 3.13
+        run: |
+          rm -rf .test-venv-313
+          python -m venv .test-venv-313
+          .test-venv-313/bin/python -m pip install --upgrade pip
+          .test-venv-313/bin/python -m pip install dist/*.whl
+          .test-venv-313/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-313/bin/annorefine --version
+          rm -rf .test-venv-313
+
+      - name: Upload wheel
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux-py${{ matrix.python-version }}
+          name: wheels-linux
           path: dist/*.whl
 
+      - name: Upload standalone binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: annorefine-linux-x86_64
+          path: annorefine-linux-x86_64
+
   build-wheels-macos:
-    name: Build macOS wheels on ${{ matrix.os }}
+    name: Build macOS arm64 wheel and binary (abi3)
     needs: [validate-tag, create-tag]
     if: always() && needs.validate-tag.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped')
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-15-intel]
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+    runs-on: macos-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -250,10 +285,10 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.11'
 
       - name: Install system dependencies (macOS)
         run: |
@@ -271,65 +306,55 @@ jobs:
       - name: Build wheel
         run: maturin build --release --out dist --features python
 
-      - name: Upload wheels
+      - name: Verify abi3 wheel and prepare standalone binary
+        run: |
+          ls -la dist/
+          test "$(find dist -maxdepth 1 -name '*-cp39-abi3-*.whl' | wc -l)" -eq 1
+          cp annorefine.data/scripts/annorefine annorefine-macos-arm64
+          chmod +x annorefine-macos-arm64
+          ./annorefine-macos-arm64 --version
+
+      - name: Set up Python 3.10 for smoke test
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Smoke-test wheel on Python 3.10
+        run: |
+          rm -rf .test-venv-310
+          python -m venv .test-venv-310
+          .test-venv-310/bin/python -m pip install --upgrade pip
+          .test-venv-310/bin/python -m pip install dist/*.whl
+          .test-venv-310/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-310/bin/annorefine --version
+          rm -rf .test-venv-310
+
+      - name: Set up Python 3.13 for smoke test
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Smoke-test wheel on Python 3.13
+        run: |
+          rm -rf .test-venv-313
+          python -m venv .test-venv-313
+          .test-venv-313/bin/python -m pip install --upgrade pip
+          .test-venv-313/bin/python -m pip install dist/*.whl
+          .test-venv-313/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-313/bin/annorefine --version
+          rm -rf .test-venv-313
+
+      - name: Upload wheel
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-${{ matrix.os }}-py${{ matrix.python-version }}
+          name: wheels-macos-arm64
           path: dist/*.whl
 
-  build-rust-binaries:
-    name: Build Rust binaries
-    needs: [validate-tag, create-tag]
-    if: always() && needs.validate-tag.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped')
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            name: annorefine-linux-x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            name: annorefine-macos-arm64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            name: annorefine-macos-x86_64
-
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.validate-tag.outputs.tag }}
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install system dependencies (Ubuntu)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config
-
-      - name: Install system dependencies (macOS)
-        if: startsWith(matrix.os, 'macos-')
-        run: |
-          brew install openssl pkg-config
-
-      - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Prepare binary
-        run: |
-          cp "target/${{ matrix.target }}/release/annorefine" "${{ matrix.name }}"
-          chmod +x "${{ matrix.name }}"
-
-      - name: Upload binary
+      - name: Upload standalone binary
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.name }}
-          path: ${{ matrix.name }}
+          name: annorefine-macos-arm64
+          path: annorefine-macos-arm64
 
   publish-to-pypi:
     name: Publish to PyPI
@@ -360,7 +385,7 @@ jobs:
 
   create-github-release:
     name: Create GitHub Release
-    needs: [validate-tag, build-rust-binaries, publish-to-pypi]
+    needs: [validate-tag, build-wheels-linux, build-wheels-macos, publish-to-pypi]
     runs-on: ubuntu-latest
 
     permissions:

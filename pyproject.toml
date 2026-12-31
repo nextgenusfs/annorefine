@@ -47,7 +47,7 @@ dev = [
 "Source" = "https://github.com/nextgenusfs/annorefine"
 
 [tool.maturin]
-features = ["pyo3/extension-module", "python"]
+features = ["pyo3/extension-module", "pyo3/abi3-py39", "python"]
 python-source = "python"
 module-name = "annorefine._annorefine"
 data = "annorefine.data"

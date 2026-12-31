@@ -130,23 +130,19 @@ jobs:
           PY
 
   build-wheels-linux:
-    name: Build Linux wheels
+    name: Build Linux wheel (abi3)
     needs: validate-tag
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13']
 
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build wheels in manylinux container
+      - name: Build wheel in manylinux container
         uses: PyO3/maturin-action@v1
         with:
           target: x86_64
           manylinux: 2_28
-          args: --release --out dist --features python -i python${{ matrix.python-version }}
+          args: --release --out dist --features python -i python3.11
           before-script-linux: |
             # Install dependencies needed for building in the manylinux container
             # - openssl-devel: for OpenSSL support
@@ -157,27 +153,58 @@ jobs:
             export LIBCLANG_PATH=$(find /usr/lib* -name "libclang.so*" 2>/dev/null | head -1 | xargs dirname)
             echo "LIBCLANG_PATH set to: $LIBCLANG_PATH"
             # Build the Rust binary inside the container
-            python build.py || true
+            python build.py
           rust-toolchain: stable
         env:
           # Tell openssl-sys to use the system OpenSSL instead of building from source
           OPENSSL_NO_VENDOR: "1"
 
-      - name: Upload wheels
+      - name: Verify abi3 wheel and bundled binary
+        run: |
+          ls -la dist/
+          test "$(find dist -maxdepth 1 -name '*-cp39-abi3-*.whl' | wc -l)" -eq 1
+          ./annorefine.data/scripts/annorefine --version
+
+      - name: Set up Python 3.10 for smoke test
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Smoke-test wheel on Python 3.10
+        run: |
+          rm -rf .test-venv-310
+          python -m venv .test-venv-310
+          .test-venv-310/bin/python -m pip install --upgrade pip
+          .test-venv-310/bin/python -m pip install dist/*.whl
+          .test-venv-310/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-310/bin/annorefine --version
+          rm -rf .test-venv-310
+
+      - name: Set up Python 3.13 for smoke test
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Smoke-test wheel on Python 3.13
+        run: |
+          rm -rf .test-venv-313
+          python -m venv .test-venv-313
+          .test-venv-313/bin/python -m pip install --upgrade pip
+          .test-venv-313/bin/python -m pip install dist/*.whl
+          .test-venv-313/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-313/bin/annorefine --version
+          rm -rf .test-venv-313
+
+      - name: Upload wheel
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-linux-py${{ matrix.python-version }}
+          name: wheels-linux
           path: dist/*.whl
 
   build-wheels-macos:
-    name: Build macOS wheels on ${{ matrix.os }}
+    name: Build macOS arm64 wheel (abi3)
     needs: validate-tag
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, macos-15-intel]
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+    runs-on: macos-latest
 
     steps:
       - uses: actions/checkout@v7
@@ -185,10 +212,10 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.11'
 
       - name: Install system dependencies (macOS)
         run: |
@@ -206,54 +233,51 @@ jobs:
       - name: Build wheel
         run: maturin build --release --out dist --features python
 
-      - name: Upload wheels
-        uses: actions/upload-artifact@v7
-        with:
-          name: wheels-${{ matrix.os }}-py${{ matrix.python-version }}
-          path: dist/*.whl
+      - name: Verify abi3 wheel and bundled binary
+        run: |
+          ls -la dist/
+          test "$(find dist -maxdepth 1 -name '*-cp39-abi3-*.whl' | wc -l)" -eq 1
+          ./annorefine.data/scripts/annorefine --version
 
-  test-install:
-    name: Test installation
-    needs: [build-wheels-linux, build-wheels-macos]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact-os: linux
-            python-version: '3.10'
-          - os: ubuntu-latest
-            artifact-os: linux
-            python-version: '3.13'
-          - os: macos-latest
-            artifact-os: macos-latest
-            python-version: '3.10'
-          - os: macos-latest
-            artifact-os: macos-latest
-            python-version: '3.13'
-
-    steps:
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.10 for smoke test
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.10'
 
-      - name: Download wheel artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: wheels-${{ matrix.artifact-os }}-py${{ matrix.python-version }}
-          path: dist/
-
-      - name: Test wheel installation
+      - name: Smoke-test wheel on Python 3.10
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install dist/*.whl
-          python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          rm -rf .test-venv-310
+          python -m venv .test-venv-310
+          .test-venv-310/bin/python -m pip install --upgrade pip
+          .test-venv-310/bin/python -m pip install dist/*.whl
+          .test-venv-310/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-310/bin/annorefine --version
+          rm -rf .test-venv-310
+
+      - name: Set up Python 3.13 for smoke test
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Smoke-test wheel on Python 3.13
+        run: |
+          rm -rf .test-venv-313
+          python -m venv .test-venv-313
+          .test-venv-313/bin/python -m pip install --upgrade pip
+          .test-venv-313/bin/python -m pip install dist/*.whl
+          .test-venv-313/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+          .test-venv-313/bin/annorefine --version
+          rm -rf .test-venv-313
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-arm64
+          path: dist/*.whl
 
   publish-to-testpypi:
     name: Publish to TestPyPI
-    needs: [validate-tag, build-wheels-linux, build-wheels-macos, test-install]
+    needs: [validate-tag, build-wheels-linux, build-wheels-macos]
     runs-on: ubuntu-latest
 
     environment:
@@ -280,36 +304,67 @@ jobs:
           print-hash: true
 
   verify-testpypi:
-    name: Verify TestPyPI installation
+    name: Verify TestPyPI installation (${{ matrix.os }})
     needs: [validate-tag, publish-to-testpypi]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, macos-15-intel]
-        python-version: ['3.10', '3.13']
+        os: [ubuntu-latest, macos-latest]
     env:
       RELEASE_VERSION: ${{ needs.validate-tag.outputs.release_version }}
 
     steps:
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.10
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.10'
 
-      - name: Install and verify from TestPyPI
+      - name: Install and verify from TestPyPI (Python 3.10)
         run: |
-          python -m pip install --upgrade pip
+          rm -rf .verify-venv-310
+          python -m venv .verify-venv-310
+          .verify-venv-310/bin/python -m pip install --upgrade pip
           for attempt in $(seq 1 18); do
             echo "Attempt ${attempt}/18: installing ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI..."
-            if python -m pip install --no-cache-dir \
+            if .verify-venv-310/bin/python -m pip install --no-cache-dir \
               --index-url https://test.pypi.org/simple/ \
               --extra-index-url https://pypi.org/simple/ \
               "${PACKAGE_NAME}==${RELEASE_VERSION}"; then
-              python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+              .verify-venv-310/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+              .verify-venv-310/bin/annorefine --version
+              rm -rf .verify-venv-310
               exit 0
             fi
             sleep 10
           done
+          rm -rf .verify-venv-310
+          echo "::error::Failed to install ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI after 180 seconds."
+          exit 1
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install and verify from TestPyPI (Python 3.13)
+        run: |
+          rm -rf .verify-venv-313
+          python -m venv .verify-venv-313
+          .verify-venv-313/bin/python -m pip install --upgrade pip
+          for attempt in $(seq 1 18); do
+            echo "Attempt ${attempt}/18: installing ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI..."
+            if .verify-venv-313/bin/python -m pip install --no-cache-dir \
+              --index-url https://test.pypi.org/simple/ \
+              --extra-index-url https://pypi.org/simple/ \
+              "${PACKAGE_NAME}==${RELEASE_VERSION}"; then
+              .verify-venv-313/bin/python -c "import annorefine; print(f'Version: {annorefine.version()}'); print(f'Threads: {annorefine.current_num_threads()}'); annorefine.test_interruptible_operation(1)"
+              .verify-venv-313/bin/annorefine --version
+              rm -rf .verify-venv-313
+              exit 0
+            fi
+            sleep 10
+          done
+          rm -rf .verify-venv-313
           echo "::error::Failed to install ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI after 180 seconds."
           exit 1
