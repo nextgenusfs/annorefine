@@ -171,9 +171,10 @@ def denovo(
     output_file: str,
     *,
     gff3_file: str = None,
-    min_coverage: int = 5,
-    min_splice_support: int = 3,
-    min_novel_gene_coverage: int = 10,
+    long_reads: bool = False,
+    min_coverage: int = None,
+    min_splice_support: int = None,
+    min_novel_gene_coverage: int = None,
     min_novel_gene_length: int = 300,
     min_exon_length: int = 50,
     validate_splice_sites: bool = True,
@@ -191,9 +192,10 @@ def denovo(
         bam_file: Path to sorted and indexed RNA-seq BAM file
         output_file: Path for output GFF3 containing predicted de novo genes
         gff3_file: Optional path to existing GFF3 annotations to exclude (also used when library_type="auto")
-        min_coverage: Minimum coverage for exon/UTR island boundaries
-        min_splice_support: Minimum reads supporting splice junctions
-        min_novel_gene_coverage: Minimum median exonic coverage for novel genes
+        long_reads: Enable ONT long-read isoform assembly mode (uses ts/XS tags and read-chain clustering)
+        min_coverage: Minimum coverage for exon/UTR island boundaries (default: 5 short-read, 2 long-read)
+        min_splice_support: Minimum reads supporting splice junctions (default: 3 short-read, 2 long-read)
+        min_novel_gene_coverage: Minimum median exonic coverage for novel genes (default: 10 short-read, 3 long-read)
         min_novel_gene_length: Minimum spliced transcript length for novel genes (bp)
         min_exon_length: Minimum exon length (bp)
         validate_splice_sites: Validate canonical splice sites
@@ -206,6 +208,13 @@ def denovo(
     Returns:
         Dictionary with prediction statistics and gene models
     """
+    if min_coverage is None:
+        min_coverage = 2 if long_reads else 5
+    if min_splice_support is None:
+        min_splice_support = 2 if long_reads else 3
+    if min_novel_gene_coverage is None:
+        min_novel_gene_coverage = 3 if long_reads else 10
+
     config = RefinementConfig(
         min_coverage=min_coverage,
         min_splice_support=min_splice_support,
@@ -218,6 +227,7 @@ def denovo(
         strand_bias_threshold=strand_bias_threshold,
         max_reads_for_strand_detection=max_reads_for_strand_detection,
         library_type=library_type,
+        long_reads=long_reads,
     )
 
     return denovo_predict(

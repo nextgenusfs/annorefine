@@ -46,7 +46,14 @@ def _bgzf_block(payload: bytes) -> bytes:
 
 
 def _bam_record(
-    qname: bytes, ref_id: int, pos0: int, flag: int, mapq: int, cigar_ops: list[tuple[int, str]], nh: int | None = None
+    qname: bytes,
+    ref_id: int,
+    pos0: int,
+    flag: int,
+    mapq: int,
+    cigar_ops: list[tuple[int, str]],
+    nh: int | None = None,
+    ts: str | None = None,
 ) -> bytes:
     """Encode a single BAM v1 alignment record."""
     op_map = {"M": 0, "I": 1, "D": 2, "N": 3, "S": 4, "H": 5, "P": 6, "=": 7, "X": 8}
@@ -57,7 +64,9 @@ def _bam_record(
     qual_bytes = b"\x1e" * qlen  # Q30
     aux = b""
     if nh is not None:
-        aux = b"NHI" + struct.pack("<I", nh)
+        aux += b"NHI" + struct.pack("<I", nh)
+    if ts is not None:
+        aux += b"tsA" + ts.encode("ascii")
     bin_val = 4681  # htslib reg2bin(0, 16384)
     fixed = struct.pack(
         "<iiBBHHHIiii",
@@ -586,6 +595,75 @@ class TestAnnoRefine:
         gff_text = out_excl.read_text()
         assert "g_exist" not in gff_text
         assert "novel_chr1_101_480_plus" in gff_text
+
+    def test_denovo_long_reads(self, tmp_path):
+        """Test RefinementConfig.long_reads and annorefine.denovo(..., long_reads=True)."""
+        assert annorefine.RefinementConfig().long_reads is False
+        cfg = annorefine.RefinementConfig(long_reads=True)
+        assert cfg.long_reads is True
+        assert "long_reads=true" in repr(cfg)
+
+        seq = bytearray(b"C" * 1800)
+        orf = b"ATG" + b"GCA" * 78 + b"TAA"  # 240 bp complete ORF
+        orf_single = b"ATG" + b"GCA" * 98 + b"TAA"  # 300 bp complete ORF
+
+        # 2-exon '+' gene: 101..=260, intron 261..=320 (GT-AG), 321..=480
+        seq[140:260] = orf[:120]
+        seq[260:262] = b"GT"
+        seq[318:320] = b"AG"
+        seq[320:440] = orf[120:]
+
+        # Single-exon '+' gene without ts tag: 901..=1280 (CDS 931..=1230)
+        seq[930:1230] = orf_single
+
+        fasta_path = tmp_path / "ont_genome.fa"
+        fasta_path.write_text(f">chr1\n{seq.decode()}\n")
+        bam_path = tmp_path / "ont_reads.bam"
+        out_path = tmp_path / "ont_denovo.gff3"
+
+        records = []
+        # 3x depth long reads with ts:A:+ (one shifted -2 bp on intron to exercise snapping)
+        for i in range(2):
+            records.append(
+                _bam_record(
+                    f"m{i}".encode(),
+                    0,
+                    100,
+                    0,
+                    60,
+                    [(160, "M"), (60, "N"), (160, "M")],
+                    ts="+",
+                )
+            )
+        records.append(
+            _bam_record(
+                b"m_jit",
+                0,
+                100,
+                0,
+                60,
+                [(158, "M"), (60, "N"), (162, "M")],
+                ts="+",
+            )
+        )
+        for i in range(3):
+            records.append(_bam_record(f"s{i}".encode(), 0, 900, 0, 60, [(380, "M")]))
+
+        _write_indexed_bam(bam_path, [("chr1", 1800)], records)
+
+        res = annorefine.denovo(
+            fasta_file=str(fasta_path),
+            bam_file=str(bam_path),
+            output_file=str(out_path),
+            long_reads=True,
+        )
+        assert res["novel_genes_detected"] == 2
+        assert res["multi_exon_genes"] == 1
+        assert res["single_exon_genes"] == 1
+        assert res["library_type"] == "U"
+        gff_text = out_path.read_text()
+        assert "novel_chr1_101_480_plus" in gff_text
+        assert "novel_chr1_901_1280_plus" in gff_text
 
 
 if __name__ == "__main__":

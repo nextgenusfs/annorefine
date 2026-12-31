@@ -489,6 +489,7 @@ pub struct RefinementConfig {
     pub strand_bias_threshold: f64,
     pub max_reads_for_strand_detection: u32,
     pub library_type: LibraryType,
+    pub long_reads: bool,
 }
 
 impl Default for RefinementConfig {
@@ -505,6 +506,7 @@ impl Default for RefinementConfig {
             strand_bias_threshold: 0.65, // 65% threshold for strand bias detection
             max_reads_for_strand_detection: 10000, // Sample up to 10k reads for detection
             library_type: LibraryType::Auto,
+            long_reads: false,
         }
     }
 }

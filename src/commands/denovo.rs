@@ -37,13 +37,17 @@ pub struct DenovoCommand {
     #[arg(long = "stranded", value_name = "TYPE", default_value = "auto")]
     stranded: String,
 
-    /// Minimum coverage for exon/UTR island boundaries
-    #[arg(long = "min-coverage", default_value = "5")]
-    min_coverage: u32,
+    /// Enable Oxford Nanopore / long-read isoform assembly mode (uses ts/XS tags and read-chain clustering)
+    #[arg(short = 'L', long = "long-reads")]
+    long_reads: bool,
 
-    /// Minimum median exonic coverage for predicted novel genes
-    #[arg(long = "min-novel-coverage", default_value = "10")]
-    min_novel_coverage: u32,
+    /// Minimum coverage for exon/UTR island boundaries (default: 5 short-read, 2 with --long-reads)
+    #[arg(long = "min-coverage")]
+    min_coverage: Option<u32>,
+
+    /// Minimum median exonic coverage for predicted novel genes (default: 10 short-read, 3 with --long-reads)
+    #[arg(long = "min-novel-coverage")]
+    min_novel_coverage: Option<u32>,
 
     /// Minimum spliced transcript length for novel genes (bp)
     #[arg(long = "min-novel-length", default_value = "300")]
@@ -53,9 +57,9 @@ pub struct DenovoCommand {
     #[arg(long = "min-exon-length", default_value = "50")]
     min_exon_length: u32,
 
-    /// Minimum number of supporting reads for splice junctions
-    #[arg(long = "min-splice-support", default_value = "3")]
-    min_splice_support: u32,
+    /// Minimum number of supporting reads for splice junctions (default: 3 short-read, 2 with --long-reads)
+    #[arg(long = "min-splice-support")]
+    min_splice_support: Option<u32>,
 
     /// Skip canonical splice site validation
     #[arg(long = "no-splice-validation")]
@@ -93,6 +97,9 @@ impl DenovoCommand {
         info!("Starting annorefine denovo v{}", env!("CARGO_PKG_VERSION"));
         info!("Input FASTA: {}", self.fasta_file.display());
         info!("Input BAM: {}", self.bam_file.display());
+        if self.long_reads {
+            info!("Mode: long-read (ONT) isoform assembly");
+        }
         if let Some(gff3) = &self.gff3_file {
             info!("Exclusion GFF3: {}", gff3.display());
         }
@@ -159,6 +166,11 @@ impl DenovoCommand {
                 let detected = library_type_from_strand_bias(stats.strand_bias);
                 info!("Auto-detected library type: {}", detected);
                 detected
+            } else if self.long_reads {
+                info!(
+                    "Long-read mode without --gff3: using per-read ts/XS tags and splice motif orientation (pass --stranded F for direct RNA)."
+                );
+                LibraryType::SingleUnstranded
             } else {
                 warn!(
                     "No --gff3 provided for --stranded auto detection; defaulting to unstranded (UU). Pass --stranded RF/FR/F/R for stranded libraries."
@@ -170,18 +182,29 @@ impl DenovoCommand {
             library_type
         };
 
+        let min_coverage = self
+            .min_coverage
+            .unwrap_or(if self.long_reads { 2 } else { 5 });
+        let min_novel_coverage =
+            self.min_novel_coverage
+                .unwrap_or(if self.long_reads { 3 } else { 10 });
+        let min_splice_support =
+            self.min_splice_support
+                .unwrap_or(if self.long_reads { 2 } else { 3 });
+
         let config = RefinementConfig {
-            min_coverage: self.min_coverage,
-            min_splice_support: self.min_splice_support,
+            min_coverage,
+            min_splice_support,
             max_utr_extension: 0,
             enable_novel_gene_detection: true,
-            min_novel_gene_coverage: self.min_novel_coverage,
+            min_novel_gene_coverage: min_novel_coverage,
             min_novel_gene_length: self.min_novel_length as u64,
             min_exon_length: self.min_exon_length as u64,
             validate_splice_sites: !self.no_splice_validation,
             strand_bias_threshold: self.strand_bias_threshold,
             max_reads_for_strand_detection: self.max_reads_strand_detection,
             library_type: final_library_type,
+            long_reads: self.long_reads,
         };
 
         let contig_map = HashMap::new();

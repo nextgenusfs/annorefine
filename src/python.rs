@@ -52,6 +52,8 @@ pub struct PyRefinementConfig {
     pub max_reads_for_strand_detection: u32,
     #[pyo3(get, set)]
     pub library_type: String,
+    #[pyo3(get, set)]
+    pub long_reads: bool,
 }
 
 #[cfg(feature = "python")]
@@ -70,7 +72,8 @@ impl PyRefinementConfig {
         validate_splice_sites = true,
         strand_bias_threshold = 0.65,
         max_reads_for_strand_detection = 10000,
-        library_type = "auto".to_string()
+        library_type = "auto".to_string(),
+        long_reads = false
     ))]
     pub fn new(
         min_coverage: u32,
@@ -84,6 +87,7 @@ impl PyRefinementConfig {
         strand_bias_threshold: f64,
         max_reads_for_strand_detection: u32,
         library_type: String,
+        long_reads: bool,
     ) -> Self {
         Self {
             min_coverage,
@@ -97,12 +101,13 @@ impl PyRefinementConfig {
             strand_bias_threshold,
             max_reads_for_strand_detection,
             library_type,
+            long_reads,
         }
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "RefinementConfig(min_coverage={}, min_splice_support={}, max_utr_extension={}, enable_novel_gene_detection={}, min_novel_gene_coverage={}, min_novel_gene_length={}, min_exon_length={}, validate_splice_sites={}, strand_bias_threshold={}, max_reads_for_strand_detection={})",
+            "RefinementConfig(min_coverage={}, min_splice_support={}, max_utr_extension={}, enable_novel_gene_detection={}, min_novel_gene_coverage={}, min_novel_gene_length={}, min_exon_length={}, validate_splice_sites={}, strand_bias_threshold={}, max_reads_for_strand_detection={}, long_reads={})",
             self.min_coverage,
             self.min_splice_support,
             self.max_utr_extension,
@@ -112,7 +117,8 @@ impl PyRefinementConfig {
             self.min_exon_length,
             self.validate_splice_sites,
             self.strand_bias_threshold,
-            self.max_reads_for_strand_detection
+            self.max_reads_for_strand_detection,
+            self.long_reads
         )
     }
 }
@@ -138,6 +144,7 @@ fn try_build_refinement_config(py_config: PyRefinementConfig) -> PyResult<Refine
         strand_bias_threshold: py_config.strand_bias_threshold,
         max_reads_for_strand_detection: py_config.max_reads_for_strand_detection,
         library_type,
+        long_reads: py_config.long_reads,
     })
 }
 
@@ -386,6 +393,7 @@ pub fn refine_annotations<'py>(
             0.65,
             10000,
             "auto".to_string(),
+            false,
         )
     }))?;
 
@@ -566,6 +574,7 @@ pub fn denovo_predict<'py>(
             0.65,
             10000,
             "auto".to_string(),
+            false,
         )
     }))?;
     rust_config.enable_novel_gene_detection = true;
@@ -616,6 +625,11 @@ pub fn denovo_predict<'py>(
                         ))
                     })?;
                     library_type_from_strand_bias(stats.strand_bias)
+                } else if rust_config.long_reads {
+                    log::info!(
+                        "Long-read mode without gff3_file: using per-read ts/XS tags and splice motif orientation"
+                    );
+                    LibraryType::SingleUnstranded
                 } else {
                     log::warn!(
                         "No gff3_file provided for library_type='auto'; defaulting to unstranded (UU)"

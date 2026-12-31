@@ -2472,3 +2472,262 @@ fn test_refine_streaming_and_from_fasta_matches_per_gene_in_memory() {
     );
     validate_gene_models(&genes_fasta).unwrap();
 }
+
+#[test]
+fn test_long_read_ont_denovo_pipeline() {
+    use annorefine::fasta::FastaContigIndex;
+    use annorefine::novel_genes::detect_novel_genes_from_fasta;
+    use rust_htslib::bam::record::Aux;
+
+    let tmp = tempdir().unwrap();
+    let fasta_path = tmp.path().join("ont_genome.fa");
+    let bam_path = tmp.path().join("ont_reads.bam");
+
+    let chrom_len = 3600usize;
+    let mut seq = vec![b'C'; chrom_len];
+
+    // Gene 1: 3-exon '+' gene (101..=220, intron 221..=280, 281..=400, intron 401..=460, 461..=580)
+    // CDS: 300 bp across exons 1-3 (40bp 5'UTR, 80+120+100=300bp CDS, 20bp 3'UTR)
+    let mut orf3 = Vec::new();
+    orf3.extend_from_slice(b"ATG");
+    for _ in 0..98 {
+        orf3.extend_from_slice(b"GCA");
+    }
+    orf3.extend_from_slice(b"TAA");
+    assert_eq!(orf3.len(), 300);
+    seq[140..220].copy_from_slice(&orf3[0..80]);
+    seq[220..222].copy_from_slice(b"GT");
+    seq[278..280].copy_from_slice(b"AG");
+    seq[280..400].copy_from_slice(&orf3[80..200]);
+    seq[400..402].copy_from_slice(b"GT");
+    seq[458..460].copy_from_slice(b"AG");
+    seq[460..560].copy_from_slice(&orf3[200..300]);
+
+    // Gene 2: adjacent 2-exon '+' gene (901..=1060, intron 1061..=1120, 1121..=1280)
+    // CDS: 240 bp (40bp 5'UTR, 120+120=240bp CDS, 40bp 3'UTR)
+    let mut orf2 = Vec::new();
+    orf2.extend_from_slice(b"ATG");
+    for _ in 0..78 {
+        orf2.extend_from_slice(b"GCA");
+    }
+    orf2.extend_from_slice(b"TAA");
+    assert_eq!(orf2.len(), 240);
+    seq[940..1060].copy_from_slice(&orf2[0..120]);
+    seq[1060..1062].copy_from_slice(b"GT");
+    seq[1118..1120].copy_from_slice(b"AG");
+    seq[1120..1240].copy_from_slice(&orf2[120..240]);
+
+    // Gene 3: 2-exon '-' gene (1801..=1960, intron 1961..=2020 [CT-AC], 2021..=2180)
+    let rev_orf2 = annorefine::types::reverse_complement_bytes(&orf2);
+    seq[1840..1960].copy_from_slice(&rev_orf2[0..120]);
+    seq[1960..1962].copy_from_slice(b"CT");
+    seq[2018..2020].copy_from_slice(b"AC");
+    seq[2020..2140].copy_from_slice(&rev_orf2[120..240]);
+
+    // Gene 4: single-exon '+' gene without ts tag (2701..=3080, CDS 2731..=3030 = 300 bp)
+    seq[2730..3030].copy_from_slice(&orf3);
+
+    let mut f = std::fs::File::create(&fasta_path).unwrap();
+    writeln!(f, ">chr1").unwrap();
+    for chunk in seq.chunks(80) {
+        f.write_all(chunk).unwrap();
+        writeln!(f).unwrap();
+    }
+    f.flush().unwrap();
+
+    let mut records = Vec::new();
+    // Gene 1: 2 full-length reads + 1 jittered (-2 bp on intron 1) + 1 5'-truncated read (intron 2 only)
+    for i in 0..2 {
+        let mut r = make_record(
+            format!("g1_full_{}", i).as_bytes(),
+            0,
+            100,
+            CigarString(vec![
+                Cigar::Match(120),
+                Cigar::RefSkip(60),
+                Cigar::Match(120),
+                Cigar::RefSkip(60),
+                Cigar::Match(120),
+            ]),
+            0,
+            60,
+            None,
+        );
+        r.push_aux(b"ts", Aux::Char(b'+')).unwrap();
+        records.push(r);
+    }
+    let mut r_jit = make_record(
+        b"g1_jit",
+        0,
+        100,
+        CigarString(vec![
+            Cigar::Match(118),
+            Cigar::RefSkip(60),
+            Cigar::Match(122),
+            Cigar::RefSkip(60),
+            Cigar::Match(120),
+        ]),
+        0,
+        60,
+        None,
+    );
+    r_jit.push_aux(b"ts", Aux::Char(b'+')).unwrap();
+    records.push(r_jit);
+
+    let mut r_trunc = make_record(
+        b"g1_trunc",
+        0,
+        300,
+        CigarString(vec![
+            Cigar::Match(100),
+            Cigar::RefSkip(60),
+            Cigar::Match(120),
+        ]),
+        0,
+        60,
+        None,
+    );
+    r_trunc.push_aux(b"ts", Aux::Char(b'+')).unwrap();
+    records.push(r_trunc);
+
+    // Gene 2: 3 full-length '+' reads (reverse-aligned with ts:A:- => genomic '+')
+    for i in 0..3 {
+        let mut r = make_record(
+            format!("g2_{}", i).as_bytes(),
+            0,
+            900,
+            CigarString(vec![
+                Cigar::Match(160),
+                Cigar::RefSkip(60),
+                Cigar::Match(160),
+            ]),
+            0x10,
+            60,
+            None,
+        );
+        r.push_aux(b"ts", Aux::Char(b'-')).unwrap();
+        records.push(r);
+    }
+
+    // 1-read chimeric read-through bridging Gene 1 and Gene 2 (must be suppressed)
+    let mut r_chim = make_record(
+        b"chim_1_2",
+        0,
+        100,
+        CigarString(vec![
+            Cigar::Match(120),
+            Cigar::RefSkip(60),
+            Cigar::Match(120),
+            Cigar::RefSkip(60),
+            Cigar::Match(600),
+            Cigar::RefSkip(60),
+            Cigar::Match(160),
+        ]),
+        0,
+        60,
+        None,
+    );
+    r_chim.push_aux(b"ts", Aux::Char(b'+')).unwrap();
+    records.push(r_chim);
+
+    // Gene 3: 3 full-length '-' reads (reverse-aligned with ts:A:+ => genomic '-')
+    for i in 0..3 {
+        let mut r = make_record(
+            format!("g3_{}", i).as_bytes(),
+            0,
+            1800,
+            CigarString(vec![
+                Cigar::Match(160),
+                Cigar::RefSkip(60),
+                Cigar::Match(160),
+            ]),
+            0x10,
+            60,
+            None,
+        );
+        r.push_aux(b"ts", Aux::Char(b'+')).unwrap();
+        records.push(r);
+    }
+
+    // Gene 4: 3 unspliced reads with NO ts tag (resolved via ORF)
+    for i in 0..3 {
+        records.push(make_record(
+            format!("g4_{}", i).as_bytes(),
+            0,
+            2700,
+            CigarString(vec![Cigar::Match(380)]),
+            0,
+            60,
+            None,
+        ));
+    }
+
+    write_indexed_bam(&bam_path, &[("chr1", chrom_len)], records);
+    let fasta_index = FastaContigIndex::from_path(&fasta_path).unwrap();
+
+    let config = RefinementConfig {
+        min_coverage: 2,
+        min_novel_gene_coverage: 3,
+        min_splice_support: 2,
+        min_novel_gene_length: 300,
+        min_exon_length: 50,
+        validate_splice_sites: true,
+        library_type: LibraryType::SingleUnstranded,
+        long_reads: true,
+        ..RefinementConfig::default()
+    };
+
+    let genes = detect_novel_genes_from_fasta(
+        &config,
+        &HashMap::new(),
+        &[],
+        &bam_path,
+        &fasta_index,
+        LibraryType::SingleUnstranded,
+    )
+    .unwrap();
+    validate_gene_models(&genes).unwrap();
+
+    assert_eq!(
+        genes.len(),
+        4,
+        "expected 4 separate genes, got: {:?}",
+        genes
+    );
+    assert_eq!(genes[0].strand, Strand::Forward);
+    assert_eq!(
+        genes[0].transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(101, 220), (281, 400), (461, 580)]
+    );
+    assert_eq!(genes[1].strand, Strand::Forward);
+    assert_eq!(
+        genes[1].transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(901, 1060), (1121, 1280)]
+    );
+    assert_eq!(genes[2].strand, Strand::Reverse);
+    assert_eq!(
+        genes[2].transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(1801, 1960), (2021, 2180)]
+    );
+    assert_eq!(genes[3].strand, Strand::Forward);
+    assert_eq!(
+        genes[3].transcripts[0]
+            .exons
+            .iter()
+            .map(|e| (e.start, e.end))
+            .collect::<Vec<_>>(),
+        vec![(2701, 3080)]
+    );
+}

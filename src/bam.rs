@@ -86,6 +86,46 @@ pub fn extract_num_hits(record: &bam::Record) -> Option<u32> {
     })
 }
 
+/// Extract genomic transcript strand from BAM auxiliary tags (`XS` or minimap2 `ts`).
+///
+/// `XS:A:+/-` is already relative to the genomic forward strand.
+/// `ts:A:+/-` (emitted by `minimap2 -ax splice`) is relative to the alignment strand, so it
+/// is flipped when `record.is_reverse()` is true.
+#[inline]
+pub fn extract_tag_transcript_strand(record: &bam::Record) -> Strand {
+    if let Ok(aux) = record.aux(b"XS") {
+        let xs = match aux {
+            rust_htslib::bam::record::Aux::Char(b'+')
+            | rust_htslib::bam::record::Aux::String("+") => Some(Strand::Forward),
+            rust_htslib::bam::record::Aux::Char(b'-')
+            | rust_htslib::bam::record::Aux::String("-") => Some(Strand::Reverse),
+            _ => None,
+        };
+        if let Some(strand) = xs {
+            return strand;
+        }
+    }
+
+    if let Ok(aux) = record.aux(b"ts") {
+        let rel = match aux {
+            rust_htslib::bam::record::Aux::Char(b'+')
+            | rust_htslib::bam::record::Aux::String("+") => Some(Strand::Forward),
+            rust_htslib::bam::record::Aux::Char(b'-')
+            | rust_htslib::bam::record::Aux::String("-") => Some(Strand::Reverse),
+            _ => None,
+        };
+        if let Some(strand) = rel {
+            return if record.is_reverse() {
+                strand.flip()
+            } else {
+                strand
+            };
+        }
+    }
+
+    Strand::Unknown
+}
+
 /// BAM reader for processing RNA-seq alignments
 pub struct BamReader {
     reader: bam::IndexedReader,
@@ -1134,4 +1174,81 @@ fn should_use_alignment_for_gene(
         library_type,
     );
     strand_matches_gene(tx_strand, gene_strand, library_type)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_htslib::bam::record::{Aux, Cigar, CigarString};
+
+    fn make_record(flag: u16, tags: Vec<(&[u8], Aux<'_>)>) -> bam::Record {
+        let mut rec = bam::Record::new();
+        rec.set(
+            b"read1",
+            Some(&CigarString(vec![Cigar::Match(100)])),
+            &[b'A'; 100],
+            &[30u8; 100],
+        );
+        rec.set_tid(0);
+        rec.set_pos(0);
+        rec.set_flags(flag);
+        for (key, val) in tags {
+            rec.push_aux(key, val).unwrap();
+        }
+        rec
+    }
+
+    #[test]
+    fn test_extract_tag_transcript_strand() {
+        // XS is genomic strand regardless of alignment orientation
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0, vec![(b"XS", Aux::Char(b'+'))])),
+            Strand::Forward
+        );
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0x10, vec![(b"XS", Aux::Char(b'+'))])),
+            Strand::Forward
+        );
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0, vec![(b"XS", Aux::Char(b'-'))])),
+            Strand::Reverse
+        );
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0x10, vec![(b"XS", Aux::Char(b'-'))])),
+            Strand::Reverse
+        );
+
+        // minimap2 ts is relative to alignment strand: flip on reverse (0x10)
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0, vec![(b"ts", Aux::Char(b'+'))])),
+            Strand::Forward
+        );
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0, vec![(b"ts", Aux::Char(b'-'))])),
+            Strand::Reverse
+        );
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0x10, vec![(b"ts", Aux::Char(b'+'))])),
+            Strand::Reverse
+        );
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0x10, vec![(b"ts", Aux::Char(b'-'))])),
+            Strand::Forward
+        );
+
+        // XS takes precedence over ts; string aux tags also handled
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(
+                0x10,
+                vec![(b"XS", Aux::String("+")), (b"ts", Aux::Char(b'+'))]
+            )),
+            Strand::Forward
+        );
+
+        // Missing tags return Unknown
+        assert_eq!(
+            extract_tag_transcript_strand(&make_record(0, vec![])),
+            Strand::Unknown
+        );
+    }
 }

@@ -201,6 +201,7 @@ impl UtrsCommand {
             strand_bias_threshold: self.strand_bias_threshold,
             max_reads_for_strand_detection: self.max_reads_strand_detection,
             library_type: final_library_type,
+            long_reads: false,
         };
 
         // 5. Run refinement (now parallel)

@@ -15,8 +15,8 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-const MIN_NOVEL_INTRON_LEN: u64 = 20;
-const MAX_NOVEL_INTRON_LEN: u64 = 50_000;
+pub(crate) const MIN_NOVEL_INTRON_LEN: u64 = 20;
+pub(crate) const MAX_NOVEL_INTRON_LEN: u64 = 50_000;
 /// Merge adjacent coverage islands separated by at most this many uncovered bases.
 /// Must remain strictly smaller than `MIN_NOVEL_INTRON_LEN`.
 const MAX_SMALL_EXON_GAP: u64 = 18;
@@ -44,15 +44,15 @@ const MIN_LOW_VALLEY_RATIO: f64 = 0.15;
 const MAX_TAPER_EXTENSION: u64 = 200;
 /// Quiet gap (bp) after the last emitted island and splice acceptor before flushing a bundle.
 /// Strictly larger than `MAX_PE_BRIDGE_GAP + MAX_TAPER_EXTENSION` (500) and `MAX_3PRIME_STOP_EXTENSION` (300).
-const BUNDLE_FLUSH_GAP: u64 = 600;
+pub(crate) const BUNDLE_FLUSH_GAP: u64 = 600;
 /// Minimum fraction of an internal exon's bases covered at `>= LOW_BRIDGE_MIN_COV`.
 const MIN_INTERNAL_EXON_COV_FRACTION: f64 = 0.70;
 /// Minimum length for internal exons bounded by canonical validated splice junctions.
-const MIN_INTERNAL_MICRO_EXON_VALIDATED: u64 = 3;
+pub(crate) const MIN_INTERNAL_MICRO_EXON_VALIDATED: u64 = 3;
 /// Minimum length for internal exons when splice site validation is disabled.
-const MIN_INTERNAL_MICRO_EXON_UNVALIDATED: u64 = 15;
+pub(crate) const MIN_INTERNAL_MICRO_EXON_UNVALIDATED: u64 = 15;
 /// Minimum sense/(sense+antisense) coverage fraction for unspliced/unvalidated stranded calls.
-const MIN_STRAND_DOMINANCE: f64 = 0.30;
+pub(crate) const MIN_STRAND_DOMINANCE: f64 = 0.30;
 /// Maximum downstream bases to scan when completing a 3'-open ORF to an in-frame stop codon.
 const MAX_3PRIME_STOP_EXTENSION: u64 = 300;
 /// Cap junctions per donor/acceptor site when a locus exceeds `MAX_LOCUS_JUNCTIONS_BEFORE_PRUNE`.
@@ -317,14 +317,14 @@ impl UnionFind {
 
 /// Merged sorted intervals of existing annotations on a single chromosome.
 #[derive(Debug, Default)]
-struct ExistingIntervals {
+pub(crate) struct ExistingIntervals {
     fwd: Vec<(u64, u64)>,
     rev: Vec<(u64, u64)>,
     all: Vec<(u64, u64)>,
 }
 
 impl ExistingIntervals {
-    fn from_genes(existing_genes: &[GeneModel], chromosome: &str) -> Self {
+    pub(crate) fn from_genes(existing_genes: &[GeneModel], chromosome: &str) -> Self {
         let mut fwd = Vec::new();
         let mut rev = Vec::new();
         let mut all = Vec::new();
@@ -360,21 +360,23 @@ impl ExistingIntervals {
         }
     }
 
-    fn overlaps(&self, start: u64, end: u64, strand: Strand) -> bool {
+    pub(crate) fn overlaps(&self, start: u64, end: u64, strand: Strand) -> bool {
         let list = self.list_for(strand);
         let idx = list.partition_point(|&(_, iv_end)| iv_end < start);
         idx < list.len() && list[idx].0 <= end
     }
 
     /// Return the end coordinate of the nearest existing interval strictly left of `start`.
-    fn left_bound(&self, start: u64, strand: Strand) -> Option<u64> {
+    #[allow(dead_code)]
+    pub(crate) fn left_bound(&self, start: u64, strand: Strand) -> Option<u64> {
         let list = self.list_for(strand);
         let idx = list.partition_point(|&(_, iv_end)| iv_end < start);
         (idx > 0).then(|| list[idx - 1].1)
     }
 
     /// Return the start coordinate of the nearest existing interval strictly right of `end`.
-    fn right_bound(&self, end: u64, strand: Strand) -> Option<u64> {
+    #[allow(dead_code)]
+    pub(crate) fn right_bound(&self, end: u64, strand: Strand) -> Option<u64> {
         let list = self.list_for(strand);
         let idx = list.partition_point(|&(iv_start, _)| iv_start <= end);
         (idx < list.len()).then(|| list[idx].0)
@@ -397,7 +399,7 @@ fn merge_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 #[inline]
-fn is_stranded_library(lib: LibraryType) -> bool {
+pub(crate) fn is_stranded_library(lib: LibraryType) -> bool {
     matches!(
         lib,
         LibraryType::SingleForward
@@ -407,7 +409,7 @@ fn is_stranded_library(lib: LibraryType) -> bool {
     )
 }
 
-fn mean_depth_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> f64 {
+pub(crate) fn mean_depth_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> f64 {
     if start > end || islands.is_empty() {
         return 0.0;
     }
@@ -435,7 +437,11 @@ fn mean_depth_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> f
     sum_depth as f64 / total_len
 }
 
-fn covered_fraction_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> f64 {
+pub(crate) fn covered_fraction_in_interval(
+    islands: &[CoverageIsland],
+    start: u64,
+    end: u64,
+) -> f64 {
     if start > end || islands.is_empty() {
         return 0.0;
     }
@@ -464,7 +470,7 @@ fn covered_fraction_in_interval(islands: &[CoverageIsland], start: u64, end: u64
 }
 
 /// Return the minimum depth across `[start, end]`, or `0` if any base is uncovered.
-fn min_depth_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> u32 {
+pub(crate) fn min_depth_in_interval(islands: &[CoverageIsland], start: u64, end: u64) -> u32 {
     if start > end || islands.is_empty() {
         return 0;
     }
@@ -527,7 +533,10 @@ fn extract_runs_in_interval(islands: &[CoverageIsland], start: u64, end: u64) ->
 }
 
 /// Derive raw `depth >= min_cov` islands directly from a lower-threshold island slice.
-fn extract_high_islands(low_islands: &[CoverageIsland], min_cov: u32) -> Vec<CoverageIsland> {
+pub(crate) fn extract_high_islands(
+    low_islands: &[CoverageIsland],
+    min_cov: u32,
+) -> Vec<CoverageIsland> {
     let mut out = Vec::new();
     for isl in low_islands {
         let mut open: Option<CoverageIsland> = None;
@@ -859,7 +868,7 @@ fn find_acceptor_island(islands: &[CoverageIsland], acceptor_pos: u64) -> Option
 
 /// Find a low-coverage split position in `[start, end]`, choosing the midpoint of the
 /// longest uncovered gap (or the longest minimum-depth run if fully covered).
-fn find_min_coverage_pos(islands: &[CoverageIsland], start: u64, end: u64) -> u64 {
+pub(crate) fn find_min_coverage_pos(islands: &[CoverageIsland], start: u64, end: u64) -> u64 {
     if start >= end {
         return start;
     }
@@ -1179,7 +1188,11 @@ pub(crate) fn compute_utr_regions(
     }
 }
 
-fn compute_confidence_score(median_cov: u32, min_novel_cov: u32, num_junctions: usize) -> f64 {
+pub(crate) fn compute_confidence_score(
+    median_cov: u32,
+    min_novel_cov: u32,
+    num_junctions: usize,
+) -> f64 {
     let cov_ratio = median_cov as f64 / min_novel_cov.max(1) as f64;
     let cov_score = (cov_ratio / (cov_ratio + 1.0)).clamp(0.0, 1.0);
     let splice_bonus = (num_junctions as f64 * 0.1).min(0.3);
@@ -1400,7 +1413,7 @@ fn best_orf_for_orientation(
     complete.map(|(s, e)| (base_exons.to_vec(), strand, s, e))
 }
 
-fn candidate_to_gene_model(
+pub(crate) fn candidate_to_gene_model(
     candidate: NovelGeneCandidate,
     config: &RefinementConfig,
     genome: &Genome,
@@ -1558,7 +1571,7 @@ fn candidate_to_gene_model(
 
 /// Deduplicate accepted novel genes that overlap on the same strand.
 /// Opposite-strand (antisense) genes are preserved.
-fn deduplicate_same_strand(mut accepted: Vec<(GeneModel, f64, u64)>) -> Vec<GeneModel> {
+pub(crate) fn deduplicate_same_strand(mut accepted: Vec<(GeneModel, f64, u64)>) -> Vec<GeneModel> {
     accepted.sort_by(|(ga, ca, la), (gb, cb, lb)| {
         cb.partial_cmp(ca)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -2126,6 +2139,19 @@ fn detect_novel_genes_on_chromosome_with_reader(
             chromosome, bam_chrom
         );
         return Ok(Vec::new());
+    }
+
+    if config.long_reads {
+        return crate::long_reads::detect_long_read_novel_genes_on_chromosome(
+            bam_reader,
+            existing_genes,
+            config,
+            effective_library_type,
+            genome,
+            chromosome,
+            bam_chrom,
+            chrom_len,
+        );
     }
 
     let boundary_cov = config

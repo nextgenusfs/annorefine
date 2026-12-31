@@ -9,6 +9,7 @@ pub mod fasta;
 pub mod gff3;
 pub mod hints_output;
 pub mod logging;
+pub(crate) mod long_reads;
 pub mod novel_genes;
 pub mod output;
 pub mod refinement;
