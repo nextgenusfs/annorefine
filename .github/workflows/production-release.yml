@@ -272,10 +272,18 @@ jobs:
           path: annorefine-linux-x86_64
 
   build-wheels-macos:
-    name: Build macOS arm64 wheel and binary (abi3)
+    name: Build macOS ${{ matrix.arch }} wheel and binary (abi3)
     needs: [validate-tag, create-tag]
     if: always() && needs.validate-tag.result == 'success' && (needs.create-tag.result == 'success' || needs.create-tag.result == 'skipped')
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
 
     steps:
       - uses: actions/checkout@v7
@@ -310,9 +318,9 @@ jobs:
         run: |
           ls -la dist/
           test "$(find dist -maxdepth 1 -name '*-cp39-abi3-*.whl' | wc -l)" -eq 1
-          cp annorefine.data/scripts/annorefine annorefine-macos-arm64
-          chmod +x annorefine-macos-arm64
-          ./annorefine-macos-arm64 --version
+          cp annorefine.data/scripts/annorefine annorefine-macos-${{ matrix.arch }}
+          chmod +x annorefine-macos-${{ matrix.arch }}
+          ./annorefine-macos-${{ matrix.arch }} --version
 
       - name: Set up Python 3.10 for smoke test
         uses: actions/setup-python@v7
@@ -347,14 +355,14 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-macos-arm64
+          name: wheels-macos-${{ matrix.arch }}
           path: dist/*.whl
 
       - name: Upload standalone binary
         uses: actions/upload-artifact@v7
         with:
-          name: annorefine-macos-arm64
-          path: annorefine-macos-arm64
+          name: annorefine-macos-${{ matrix.arch }}
+          path: annorefine-macos-${{ matrix.arch }}
 
   publish-to-pypi:
     name: Publish to PyPI

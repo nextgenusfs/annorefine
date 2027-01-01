@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "annorefine"
-version = "2026.12.31"
+version = "2027.1.1"
 description = "Genome annotation refinement using RNA-seq data"
 authors = [
     {name = "Jon Palmer", email = "nextgenusfs@gmail.com"},
