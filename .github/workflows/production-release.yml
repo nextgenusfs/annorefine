@@ -367,6 +367,7 @@ jobs:
   publish-to-pypi:
     name: Publish to PyPI
     needs: [validate-tag, build-wheels-linux, build-wheels-macos]
+    if: always() && needs.validate-tag.result == 'success' && needs.build-wheels-linux.result == 'success' && needs.build-wheels-macos.result == 'success'
     runs-on: ubuntu-latest
 
     environment:
@@ -394,6 +395,7 @@ jobs:
   create-github-release:
     name: Create GitHub Release
     needs: [validate-tag, build-wheels-linux, build-wheels-macos, publish-to-pypi]
+    if: always() && needs.publish-to-pypi.result == 'success'
     runs-on: ubuntu-latest
 
     permissions:
